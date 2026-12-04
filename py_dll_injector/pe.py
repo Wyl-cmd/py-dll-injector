@@ -205,3 +205,19 @@ def find_forwarder(pe: pefile.PE, name: str) -> str | None:
         if symbol.name and symbol.name.decode("utf-8", "replace") == name:
             return symbol.forwarder.decode("utf-8", "replace") if symbol.forwarder else None
     return None
+
+
+def rva_to_offset(path: str, rva: int) -> int | None:
+    """把 RVA 换算成文件偏移（反射式注入要在原始文件缓冲区里定位加载器代码）。"""
+    try:
+        binary = pefile.PE(path, fast_load=True)
+    except (pefile.PEFormatError, OSError):
+        return None
+    try:
+        for section in binary.sections:
+            start = int(section.VirtualAddress)
+            if start <= rva < start + max(int(section.Misc_VirtualSize), int(section.SizeOfRawData)):
+                return int(section.PointerToRawData) + (rva - start)
+        return int(rva)  # 落在头部时 RVA 与文件偏移一致
+    finally:
+        binary.close()

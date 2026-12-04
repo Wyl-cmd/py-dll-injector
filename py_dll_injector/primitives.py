@@ -30,8 +30,11 @@ ACCESS_QUERY_LIMITED = 0x1000
 
 #: R1 这类「写路径 + 建线程」真正需要的权限，不含 VM_READ
 ACCESS_SYNCHRONIZE = 0x00100000
-#: 注入所需的最小权限；带 SYNCHRONIZE 是为了在目标退出后仍能读到退出码（崩溃归因）
-ACCESS_INJECT = ACCESS_CREATE_THREAD | ACCESS_VM_OPERATION | ACCESS_VM_WRITE | ACCESS_QUERY_LIMITED | ACCESS_SYNCHRONIZE
+#: 注入所需的最小权限。带 VM_READ 是手动映射要读导入解析结果、带 SYNCHRONIZE 是要在目标退出后读退出码
+ACCESS_INJECT = (
+    ACCESS_CREATE_THREAD | ACCESS_VM_OPERATION | ACCESS_VM_WRITE | ACCESS_VM_READ
+    | ACCESS_QUERY_LIMITED | ACCESS_SYNCHRONIZE
+)
 
 MEM_COMMIT = 0x1000
 MEM_RESERVE = 0x2000
@@ -130,6 +133,12 @@ def open_process(pid: int, access: int = ACCESS_INJECT) -> int:
 def close_handle(handle: int | None) -> None:
     if handle:
         api.CloseHandle.call(handle)
+
+
+def allocate_at(handle: int, address: int, size: int, protect: int = PAGE_READWRITE) -> int | None:
+    """在指定地址申请内存；该地址被占用时返回 None（不抛异常）。"""
+    result = api.VirtualAllocEx.call(handle, address, size, MEM_COMMIT | MEM_RESERVE, protect)
+    return int(result.value) if result.ok else None
 
 
 def allocate(handle: int, size: int, purpose: str = "", protect: int = PAGE_READWRITE) -> int:

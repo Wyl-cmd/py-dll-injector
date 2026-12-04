@@ -333,6 +333,30 @@ def _verify(
     resume: Callable[[], bool] | None = None,
 ) -> None:
     """L1 落位、L2 握手、L3 稳定观察。"""
+    recipe = recipes.get(report.recipe_id)
+    if recipe is not None and recipe.no_loader:
+        # 手动映射 / 反射式：目标模块表里没有记录，落位靠「映像内存确实存在」判定
+        base = report.module_base
+        region = target.region_of(ctx.profile.pid, base) if base else None
+        if base and region is not None and region["state"] == 0x1000:
+            report.mark(Level.L1, PASSED)
+        else:
+            report.mark(Level.L1, FAILED)
+            report.failure = Failure.blocked(
+                "映像没有建立：目标里找不到映射后的内存区域",
+                "用 inspect 查看目标内存；手动映射对 DLL 与目标都有额外要求，见方案第 5 节",
+            )
+        if Level.L0.name not in report.validation:
+            report.mark(Level.L0, PASSED)
+        if report.failure is not None:
+            return
+        if "PyInjector_Ping" in ctx.dll.sdk_exports:
+            _verify_ping(ctx, report)
+        else:
+            report.mark(Level.L2, SKIPPED)
+        _settle(ctx, report, settle_seconds)
+        return
+
     modules, error = _reload_modules(ctx.profile, ctx.dll_path, resume)
     if error is not None:
         report.mark(Level.L1, SKIPPED)
@@ -366,6 +390,10 @@ def _verify(
     else:
         report.mark(Level.L2, SKIPPED)
 
+    _settle(ctx, report, settle_seconds)
+
+
+def _settle(ctx: RecipeContext, report: InjectionReport, settle_seconds: float) -> None:
     stable, warnings, exit_code = primitives.settle(ctx.profile.pid, settle_seconds, handle=ctx.handle)
     report.warnings.extend(warnings)
     if stable:
@@ -412,14 +440,24 @@ def _reload_modules(
 
 def _verify_ping(ctx: RecipeContext, report: InjectionReport) -> None:
     """L2：远程调用 PyInjector_Ping，验证入口点执行完、导出可调用。"""
-    try:
-        address = primitives.remote_export(
-            ctx.profile, os.path.basename(ctx.dll_path), "PyInjector_Ping"
-        )
-    except PrimitiveError as exc:
-        report.mark(Level.L2, SKIPPED)
-        report.warnings.append(f"无法解析 Ping 导出：{exc}")
-        return
+    recipe = recipes.get(report.recipe_id)
+    if recipe is not None and recipe.no_loader:
+        # 模块表里没有记录，导出地址 = 映像基址 + 磁盘上的导出 RVA
+        rva, forwarder = pe.export_rva_in_file(ctx.dll_path, "PyInjector_Ping")
+        if rva is None or forwarder:
+            report.mark(Level.L2, SKIPPED)
+            report.warnings.append("手动映射的 DLL 找不到 PyInjector_Ping 的固定地址，跳过 L2")
+            return
+        address = (report.module_base or 0) + rva
+    else:
+        try:
+            address = primitives.remote_export(
+                ctx.profile, os.path.basename(ctx.dll_path), "PyInjector_Ping"
+            )
+        except PrimitiveError as exc:
+            report.mark(Level.L2, SKIPPED)
+            report.warnings.append(f"无法解析 Ping 导出：{exc}")
+            return
     expected = PING_CHALLENGE ^ PING_MAGIC
     thread = primitives.run_remote_thread(ctx.handle, address, PING_CHALLENGE, ctx.timeout)
     ctx.txn.note_thread(thread.tid)

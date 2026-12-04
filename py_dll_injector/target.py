@@ -842,3 +842,27 @@ def find_export_by_scan(pid: int, function: str, bits: int, limit: int | None = 
         return None
     finally:
         api.CloseHandle.call(handle)
+
+
+def region_of(pid: int, address: int) -> dict[str, int] | None:
+    """查一块内存区域的状态（用手动映射的落位核对）。"""
+    opened = api.OpenProcess.call(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+    if not opened.ok:
+        return None
+    handle = int(opened.value)
+    info = MEMORY_BASIC_INFORMATION()
+    try:
+        result = api.VirtualQueryEx.call(
+            handle, address, ctypes.byref(info), ctypes.sizeof(MEMORY_BASIC_INFORMATION)
+        )
+        if not result.ok or not result.value:
+            return None
+        return {
+            "base": int(info.BaseAddress or 0),
+            "size": int(info.RegionSize or 0),
+            "state": int(info.State),
+            "protect": int(info.Protect),
+            "type": int(info.Type),
+        }
+    finally:
+        api.CloseHandle.call(handle)

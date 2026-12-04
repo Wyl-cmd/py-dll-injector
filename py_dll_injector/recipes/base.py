@@ -66,6 +66,8 @@ class Recipe:
     traces: str = ""
     #: 只能由本工具启动目标时使用（R6 / R7）
     launch_only: bool = False
+    #: 不经加载器（R10 / R11）：目标模块表里没有记录，落位核对方式不同
+    no_loader: bool = False
 
     def supports(self, ctx: RecipeContext) -> tuple[bool, str]:
         """返回（是否可用, 原因）。不可用的原因会显示在预检里。"""

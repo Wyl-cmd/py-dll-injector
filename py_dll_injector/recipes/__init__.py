@@ -16,6 +16,7 @@ from .hijack import ThreadHijack
 from .hook import HookInjection
 from .launch import EarlyBird, LaunchAndInject
 from .loader_threads import NtCreateThread, RtlCreateUserThread
+from .manual import ManualMap
 from .native import NativeLoaderStub
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "EarlyBird",
     "HookInjection",
     "LaunchAndInject",
+    "ManualMap",
     "NativeLoaderStub",
     "NtCreateThread",
     "RtlCreateUserThread",
