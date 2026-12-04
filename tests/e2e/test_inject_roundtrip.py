@@ -126,6 +126,22 @@ class InjectRoundTripTest(unittest.TestCase):
         report = pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.2))
         self.assertTrue(report.ok, msg=report.render() + self.evidence())
 
+    def test_name_outside_system_code_page_loads(self) -> None:
+        """回归（CI 上 4 个用例失败的原因）：文件名里有系统代码页表示不了的字符。
+
+        Toolhelp32 把这类字符报成问号（英文系统上的汉字、中文系统上的 emoji），落位核对
+        曾因此把加载成功判成失败。本机用 emoji 复现同样的机制；系统代码页能表示它时跳过。
+        """
+        name = f"测试{chr(0x1F600)}.dll"
+        if target.lossy_form(name) == name:
+            self.skipTest("本机的系统代码页能表示这个文件名，复现不了")
+        dll = os.path.join(self.dir, name)
+        shutil.copy2(os.path.join(SYSTEM32, "winmm.dll"), dll)
+        report = pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=dll, settle=0.2))
+        self.assertTrue(report.ok, msg=report.render() + self.evidence())
+        self.assertEqual(report.validation.get("L1"), pipeline.PASSED, msg=report.render())
+        self.assertIsNotNone(target.profile(self.child.pid).module_named(name), msg=self.evidence())
+
     def test_short_path_form_finds_module(self) -> None:
         """同一个文件用 8.3 短路径名指定时，落位核对也必须对得上。
 

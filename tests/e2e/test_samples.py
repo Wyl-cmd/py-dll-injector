@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 import time
 import unittest
 
@@ -56,6 +58,41 @@ class SampleHandshakeTest(unittest.TestCase):
         if target.host_bits() != 64:
             self.skipTest("需要 64 位宿主才能跑 WOW64 目标")
         self._roundtrip("x86")
+
+    def _roundtrip_lossy_name(self, arch: str) -> None:
+        """文件名里有系统代码页表示不了的字符时，也要按名字找到模块并完成 L2 握手。
+
+        Toolhelp32 把这类字符报成问号，取导出地址时按名字找模块会落空（CI 上发现）。
+        """
+        name = f"probe{chr(0x1F600)}.dll"
+        if target.lossy_form(name) == name:
+            self.skipTest("本机的系统代码页能表示这个文件名，复现不了")
+        exe = require(sample(arch, "target.exe"))
+        temp = tempfile.mkdtemp(prefix="pyinj-lossy-")
+        dll = os.path.join(temp, name)
+        shutil.copy2(require(sample(arch, "probe.dll")), dll)
+        launched = launcher.launch(exe, "--alertable")
+        from py_dll_injector import pipeline
+        from py_dll_injector.pipeline import InjectionRequest
+
+        try:
+            time.sleep(1.0)
+            report = pipeline.inject(InjectionRequest(pid=launched.pid, dll_path=dll, settle=0.5))
+            self.assertTrue(report.ok, msg=report.render())
+            self.assertEqual(report.validation.get("L2"), pipeline.PASSED, msg=report.render())
+            self.assertIsNotNone(target.profile(launched.pid).module_named(name))
+        finally:
+            launched.terminate()
+            launched.close()
+            shutil.rmtree(temp, ignore_errors=True)
+
+    def test_x64_handshake_with_name_outside_system_code_page(self) -> None:
+        self._roundtrip_lossy_name("x64")
+
+    def test_x86_handshake_with_name_outside_system_code_page(self) -> None:
+        if target.host_bits() != 64:
+            self.skipTest("需要 64 位宿主才能跑 WOW64 目标")
+        self._roundtrip_lossy_name("x86")
 
 
 @unittest.skipIf(REASON is not None, REASON or "")

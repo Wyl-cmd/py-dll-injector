@@ -71,6 +71,11 @@ CreateToolhelp32Snapshot = define(
 )
 Module32FirstW = define("Module32FirstW", wt.BOOL, [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)])
 Module32NextW = define("Module32NextW", wt.BOOL, [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)])
+# Toolhelp32 的模块名会丢掉系统代码页表示不了的字符，用它按基址向目标加载器取真实路径。
+# 返回长度，0 表示失败（不是 0xFFFFFFFF），所以调用方要看返回值本身
+K32GetModuleFileNameExW = define(
+    "K32GetModuleFileNameExW", wt.DWORD, [wt.HANDLE, wt.HMODULE, wt.LPWSTR, wt.DWORD], kind="dword"
+)
 
 # ---------------------------------------------------------------- 本地加载器
 

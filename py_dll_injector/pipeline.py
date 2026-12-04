@@ -198,13 +198,15 @@ def module_by_returned_handle(
     """路径对不上时的另一条证据：``LoadLibrary`` 的返回值就是模块基址。
 
     远程线程的退出码是这个基址的低 32 位。同时要求文件名一致，避免与低 32 位恰好
-    相同的别的模块混淆。
+    相同的别的模块混淆。文件名也接受「按系统代码页转换后」的样子：真实路径取不回来时
+    （没有权限读目标），Toolhelp32 报的就是那种丢了字符的名字。
     """
     if exit_code is None:
         return None
     wanted = os.path.basename(dll_path).lower()
+    accepted = {wanted, target.lossy_form(wanted)}
     for module in modules:
-        if (module.base & 0xFFFFFFFF) == exit_code and module.name.lower() == wanted:
+        if (module.base & 0xFFFFFFFF) == exit_code and module.name.lower() in accepted:
             return module
     return None
 

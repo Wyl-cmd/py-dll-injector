@@ -9,7 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
 
@@ -27,6 +27,7 @@ from .winapi._errors import normalize
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_VM_READ = 0x0010
 THREAD_QUERY_LIMITED_INFORMATION = 0x0800
 
 TOKEN_QUERY = 0x0008
@@ -389,7 +390,7 @@ def modules_of(pid: int, attempts: int = 5) -> list[Module]:
                     modules = [_module_from_entry(entry)]
                     while api.Module32NextW.call(handle, ctypes.byref(entry)).ok:
                         modules.append(_module_from_entry(entry))
-                    return modules
+                    return _repair_lossy_names(pid, modules)
                 error = first.error
             finally:
                 api.CloseHandle.call(handle)
@@ -401,6 +402,56 @@ def modules_of(pid: int, attempts: int = 5) -> list[Module]:
 
 def _module_from_entry(entry: MODULEENTRY32W) -> Module:
     return Module(name=entry.szModule, path=entry.szExePath, base=entry.base, size=int(entry.modBaseSize))
+
+
+#: Toolhelp32 转换不了的字符会变成它；文件名里不允许出现它，所以见到就一定是转换丢的
+LOSSY_MARK = "?"
+
+
+def lossy_form(text: str) -> str:
+    """按系统代码页转换后的样子：表示不了的字符变成「?」，与 Toolhelp32 的行为一致。"""
+    return text.encode("mbcs", "replace").decode("mbcs", "replace")
+
+
+def _repair_lossy_names(pid: int, modules: list[Module]) -> list[Module]:
+    """把 Toolhelp32 丢掉的字符补回来。
+
+    Toolhelp32 的模块名与路径会经过一次系统代码页的转换，表示不了的字符变成「?」：
+    英文系统上的中文文件名、中文系统上的 emoji 都是这样。实测此时注入其实是成功的，
+    落位核对却因为名字对不上而判成失败。带「?」的条目改用 ``GetModuleFileNameExW``
+    向目标的加载器取真实路径（按基址查询，对 32 位目标同样有效）；取不到就保留原值。
+    """
+    if not any(LOSSY_MARK in module.name or LOSSY_MARK in module.path for module in modules):
+        return modules
+    opened = api.OpenProcess.call(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
+    if not opened.ok:
+        return modules
+    handle = int(opened.value)
+    buffer = ctypes.create_unicode_buffer(1024)
+    try:
+
+        def read_path(base: int) -> str:
+            result = api.K32GetModuleFileNameExW.call(handle, base, buffer, len(buffer))
+            return buffer.value if result.ok and result.value else ""
+
+        return _repaired(modules, read_path)
+    finally:
+        api.CloseHandle.call(handle)
+
+
+def _repaired(modules: list[Module], read_path: Callable[[int], str]) -> list[Module]:
+    """只动带「?」的条目；``read_path`` 给不出路径（空串）的条目保持原样。"""
+    repaired = []
+    for module in modules:
+        if LOSSY_MARK in module.name or LOSSY_MARK in module.path:
+            path = read_path(module.base)
+            if path:
+                repaired.append(
+                    Module(name=os.path.basename(path), path=path, base=module.base, size=module.size)
+                )
+                continue
+        repaired.append(module)
+    return repaired
 
 
 def loader_ready(modules: list[Module]) -> bool:
