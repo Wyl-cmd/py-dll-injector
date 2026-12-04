@@ -264,6 +264,13 @@ def remote_export(profile: TargetProfile, module_name: str, function: str, _dept
         raise PrimitiveError("remote_export", 0, f"导出转发链过深：{module_name}!{function}")
     module = profile.module_named(module_name)
     if module is None:
+        if not profile.modules:
+            raise PrimitiveError(
+                "remote_export",
+                0,
+                f"目标模块列表为空（挂起创建的进程枚举不到模块），取不到 {module_name} 的地址；"
+                "这类目标需要 PEB 级枚举，属于阶段 3 的 R6/R7",
+            )
         raise PrimitiveError("remote_export", 0, f"目标里没有加载 {module_name}")
     rva, forwarder = pe.export_rva_in_file(module.path, function)
     if forwarder:

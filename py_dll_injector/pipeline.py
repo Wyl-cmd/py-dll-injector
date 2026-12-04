@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 from . import diagnose, guard, pe, primitives, recipes, signature, target
 from .log import Logger
@@ -50,6 +51,8 @@ class InjectionRequest:
     settle: float = 3.0
     confirm_name: str = ""
     logger: Logger | None = None
+    #: 目标处于挂起状态时，核对模块前需要先恢复（R7 启动并注入用）
+    resume: Callable[[], bool] | None = None
 
 
 def precheck(pid: int, dll_path: str) -> PreCheckReport:
@@ -76,6 +79,11 @@ def _inspect(pid: int, dll_path: str) -> tuple[PreCheckReport, TargetProfile | N
 
     if not profile.image_path:
         report.warn("读不到目标的映像路径，依赖与位数判断可能不准")
+    if not profile.modules_ok:
+        report.warn(
+            "目标的模块列表暂时不可用（常见于挂起创建的进程）："
+            "加载器还没建立模块链，R1 这类需要目标内函数地址的配方会失败"
+        )
     if profile.bits == 0:
         report.block("无法判断目标位数")
     elif host_bits() == 32 and profile.bits == 64:
@@ -247,7 +255,7 @@ def inject(request: InjectionRequest) -> InjectionReport:
     try:
         _execute(recipe, ctx, report)
         if report.failure is None:
-            _verify(ctx, report, request.settle)
+            _verify(ctx, report, request.settle, request.resume)
     finally:
         _cleanup(handle, txn, report)
         primitives.close_handle(handle)
@@ -295,9 +303,22 @@ def _fail_with_diagnosis(exc: InjectionFailure, ctx: RecipeContext, report: Inje
     report.failure = Failure.from_code(exc.api, exc.code, exc.detail)
 
 
-def _verify(ctx: RecipeContext, report: InjectionReport, settle_seconds: float) -> None:
+def _verify(
+    ctx: RecipeContext,
+    report: InjectionReport,
+    settle_seconds: float,
+    resume: Callable[[], bool] | None = None,
+) -> None:
     """L1 落位、L2 握手、L3 稳定观察。"""
-    modules = _reload_modules_until_found(ctx.profile, ctx.dll_path)
+    modules, error = _reload_modules(ctx.profile, ctx.dll_path, resume)
+    if error is not None:
+        report.mark(Level.L1, SKIPPED)
+        report.warnings.append(f"无法核对模块列表：{error}")
+        report.failure = Failure.blocked(
+            "模块核对没有完成，注入结果未确认",
+            "目标可能仍处于挂起状态；恢复后重新执行 check 确认模块是否已加载",
+        )
+        return
     ctx.profile.modules = modules
     module = module_by_path(ctx.profile, ctx.dll_path)
 
@@ -329,14 +350,35 @@ def _verify(ctx: RecipeContext, report: InjectionReport, settle_seconds: float) 
             )
 
 
-def _reload_modules_until_found(profile: TargetProfile, dll_path: str) -> list[Module]:
-    for _ in range(MODULE_POLL_ATTEMPTS):
-        modules = target.modules_of(profile.pid)
+def _reload_modules(
+    profile: TargetProfile,
+    dll_path: str,
+    resume: Callable[[], bool] | None = None,
+) -> tuple[list[Module], str | None]:
+    """重新枚举模块并等新模块出现。
+
+    挂起创建的进程枚举不到模块（错误 299：加载器还没建立模块链），
+    此时若给了 ``resume`` 就先恢复进程再试，这样 R7「启动并注入」才能拿到可信结果。
+    """
+    last_error = ""
+    for attempt in range(MODULE_POLL_ATTEMPTS):
+        try:
+            modules = target.modules_of(profile.pid)
+        except TargetError as exc:
+            last_error = str(exc)
+            if resume is not None and attempt == 0:
+                resume()
+                time.sleep(0.2)
+            else:
+                time.sleep(MODULE_POLL_INTERVAL)
+            continue
         profile.modules = modules
         if module_by_path(profile, dll_path) is not None:
-            return modules
+            return (modules, None)
         time.sleep(MODULE_POLL_INTERVAL)
-    return profile.modules
+    if last_error:
+        return ([], last_error)
+    return (profile.modules, None)
 
 
 def _verify_ping(ctx: RecipeContext, report: InjectionReport) -> None:

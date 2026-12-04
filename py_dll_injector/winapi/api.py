@@ -124,6 +124,27 @@ SetProcessValidCallTargets = define(
 #: 阶段 0 的自检用
 IsUserAnAdmin = define("IsUserAnAdmin", wt.BOOL, [], modules=("shell32",))
 
+# ---------------------------------------------------------------- 启动目标（阶段 2）
+
+CreateProcessW = define(
+    "CreateProcessW",
+    wt.BOOL,
+    [wt.LPCWSTR, wt.LPWSTR, PVOID, PVOID, wt.BOOL, wt.DWORD, PVOID, wt.LPCWSTR, PVOID, PVOID],
+)
+InitializeProcThreadAttributeList = define(
+    "InitializeProcThreadAttributeList", wt.BOOL, [PVOID, wt.DWORD, wt.DWORD, ctypes.POINTER(SIZE_T)]
+)
+UpdateProcThreadAttribute = define(
+    "UpdateProcThreadAttribute",
+    wt.BOOL,
+    [PVOID, wt.DWORD, SIZE_T, PVOID, SIZE_T, PVOID, ctypes.POINTER(SIZE_T)],
+)
+DeleteProcThreadAttributeList = define(
+    "DeleteProcThreadAttributeList", None, [PVOID], kind="always"
+)
+ResumeThread = define("ResumeThread", wt.DWORD, [wt.HANDLE], kind="dword")
+TerminateProcess = define("TerminateProcess", wt.BOOL, [wt.HANDLE, wt.UINT])
+
 # ---------------------------------------------------------------- 完整性级别（阶段 1）
 
 GetSidSubAuthorityCount = define(

@@ -7,10 +7,11 @@ import json
 import sys
 from typing import Any, Sequence
 
-from . import __version__, guard, history, pipeline, target
+from . import __version__, guard, history, launcher, pipeline, target
 from .environment import collect
 from .log import ConsoleSink, Logger, Severity
 from .pipeline import InjectionRequest
+from .primitives import PrimitiveError
 from .report import InjectionReport, PreCheckReport
 from .target import TargetError
 from .textutil import columns, pad, truncate
@@ -22,7 +23,6 @@ EXIT_NOT_IMPLEMENTED = 3
 
 #: 还没实现的子命令及其所属阶段
 STAGE_OF = {
-    "launch": 2,
     "call": 4,
     "log": 4,
     "watch": 4,
@@ -85,9 +85,16 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("exe", help="可执行文件")
     launch.add_argument("--args", default="", help="传给目标的命令行参数")
     launch.add_argument("--suspended", action="store_true", help="挂起创建，注入后再恢复")
-    launch.add_argument("--mitigation", action="append", default=[], help="创建时施加的缓解策略")
+    launch.add_argument(
+        "--mitigation",
+        action="append",
+        default=[],
+        help="创建时施加的缓解策略，可重复或逗号分隔：" + "、".join(launcher.MITIGATIONS),
+    )
     launch.add_argument("--dll", default="", help="启动后要注入的 DLL")
     launch.add_argument("--method", default="auto", help="配方 ID，或 auto")
+    launch.add_argument("--timeout", type=float, default=10.0, help="单步等待上限（秒）")
+    launch.add_argument("--settle", type=float, default=1.0, help="L3 稳定观察时长（秒）")
     _add_output_flags(launch)
 
     call = subparsers.add_parser("call", help="远程调用目标内 DLL 的导出函数")
@@ -273,6 +280,61 @@ def _cmd_eject(args: argparse.Namespace) -> int:
     return _report_injection(report, args.json)
 
 
+def _cmd_launch(args: argparse.Namespace) -> int:
+    mitigations: list[str] = []
+    for item in args.mitigation:
+        mitigations.extend(part for part in item.replace(",", " ").split() if part)
+    try:
+        launched = launcher.launch(
+            args.exe, args.args, suspended=args.suspended, mitigations=mitigations
+        )
+    except (launcher.LaunchError, PrimitiveError) as exc:
+        raise UsageError(f"启动失败：{exc}") from exc
+
+    info = {
+        "pid": launched.pid,
+        "command_line": launched.command_line,
+        "mitigations": list(launched.mitigations),
+        "suspended": launched.suspended,
+    }
+    try:
+        report = None
+        if args.dll:
+            # 挂起创建 + 注入 = 阶段 3 的 R7「启动并注入」；这里先按 R1 注入再恢复
+            report = pipeline.inject(
+                InjectionRequest(
+                    pid=launched.pid,
+                    dll_path=args.dll,
+                    method=args.method,
+                    timeout=args.timeout,
+                    settle=args.settle,
+                    # 挂起创建时，模块核对需要先恢复进程
+                    resume=launched.resume if launched.suspended else None,
+                )
+            )
+            history.record(report)
+        if launched.suspended:
+            info["resumed"] = launched.resume()
+    finally:
+        launched.close()  # 关句柄不会结束进程
+
+    if args.json:
+        payload = dict(info)
+        if report is not None:
+            payload["injection"] = report.to_dict()
+        _emit(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        titles = [launcher.MITIGATION_TITLES.get(name, name) for name in launched.mitigations]
+        _emit(f"已启动：pid {launched.pid}")
+        _emit(f"  命令行: {launched.command_line}")
+        _emit(f"  策略  : {'、'.join(titles) if titles else '无'}")
+        if report is not None:
+            _emit(report.render())
+    if report is None:
+        return EXIT_OK
+    return EXIT_OK if report.ok else EXIT_FAIL
+
+
 def _cmd_history(args: argparse.Namespace) -> int:
     if args.replay:
         entry = history.find(args.replay)
@@ -336,6 +398,7 @@ _HANDLERS = {
     "check": _cmd_check,
     "inject": _cmd_inject,
     "eject": _cmd_eject,
+    "launch": _cmd_launch,
     "history": _cmd_history,
 }
 

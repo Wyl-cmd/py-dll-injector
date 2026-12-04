@@ -111,6 +111,7 @@ class TargetProfile:
     protected: bool = False
     policies: dict[str, bool] = field(default_factory=dict)
     modules: list[Module] = field(default_factory=list)
+    modules_ok: bool = True
     create_time: float = 0.0
     query_ok: bool = True
     query_error: int = 0
@@ -141,6 +142,7 @@ class TargetProfile:
             "policies": self.policies,
             "policy_text": self.policy_text(),
             "modules": len(self.modules),
+            "modules_ok": self.modules_ok,
             "create_time": self.create_time,
             "query_ok": self.query_ok,
             "query_error": self.query_error,
@@ -387,7 +389,12 @@ def profile(pid: int, *, with_modules: bool = True) -> TargetProfile:
 
     result.name = os.path.basename(result.image_path) or _process_name(pid)
     if with_modules:
-        result.modules = modules_of(pid)
+        try:
+            result.modules = modules_of(pid)
+        except TargetError:
+            # 挂起创建的进程还没建立模块链，枚举会返回 299（只复制了一部分）。
+            # 这不是致命错误：调用方应先恢复进程再核对模块。
+            result.modules_ok = False
     return result
 
 
