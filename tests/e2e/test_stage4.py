@@ -36,7 +36,8 @@ def cli(*args: str, timeout: float = 30.0, env: dict | None = None) -> subproces
         errors="replace",
         timeout=timeout,
         cwd=ROOT,
-        env={**os.environ, **(env or {})},
+        # 子进程的输出编码固定为 UTF-8，测试才知道用什么解码（程序本身对 cp1252 有回归测试）
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})},
     )
 
 
@@ -87,6 +88,7 @@ class RemoteCallTest(unittest.TestCase):
             [sys.executable, "-m", "py_dll_injector", "log", str(self.launched.pid), "--timeout", "6"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
             errors="replace", cwd=ROOT,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
         try:
             time.sleep(1.0)
@@ -119,6 +121,7 @@ class WatchAndHistoryTest(unittest.TestCase):
              "--dll", dll, "--timeout", "20"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
             errors="replace", cwd=ROOT,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
         launched = None
         try:

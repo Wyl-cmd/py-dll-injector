@@ -11,15 +11,13 @@ Windows 下的 DLL 注入工具，用 Python 编写，注入相关的系统调�
 | 能力 | 状态 |
 | --- | --- |
 | 注入内核：预检 → 执行 → 分级验证 → 诊断 → 清理 | 可用 |
-| 配方 R1：`CreateRemoteThread` + `LoadLibraryW` | 可用 |
-| 64 位工具注入 32 位目标 | 可用 |
-| 命令行：`doctor`、`list`、`inspect`、`check`、`inject`、`eject`、`launch`、`history` | 可用 |
-| 靶场：x64 / x86 靶子进程、探针 DLL、SDK、可加缓解策略的启动器 | 可用 |
-| 其余加载器类配方（R2–R9）：`NtCreateThreadEx`、`RtlCreateUserThread`、线程劫持、APC 注入、Early Bird、启动并注入、`SetWindowsHookEx`、原生加载桩 | 未开始，阶段 3 |
-| 调试套件：`call`、`log`、`watch`、崩溃归因 | 未开始，阶段 4 |
-| 不经加载器的配方：手动映射、反射式注入 | 未开始，阶段 5 |
-| 新图形界面 | 未开始，阶段 6（旧版见下文） |
-| 打包好的可执行文件、32 位工具 | 未开始，阶段 7 |
+| 加载器类配方：R1 `CreateRemoteThread`、R2 `NtCreateThreadEx`、R3 `RtlCreateUserThread`、R4 线程劫持、R5 APC、R6 Early Bird、R7 启动并注入、R8 `SetWindowsHookEx`、R9 原生加载桩 | 可用 |
+| 手动映射（R10，不经加载器） | 可用（带 TLS 回调的 DLL、开启 CFG 的目标除外） |
+| 反射式注入（R11） | 未实现（阶段 5 剩余部分） |
+| 64 位工具注入 32 位目标 | 可用（R5 / R8 / R6 不支持跨位数，会在预检说明原因） |
+| 调试套件：`call`、`log`、`watch`、崩溃归因、历史重放 | 可用 |
+| 图形界面：`pyinjector gui`（旧 `dll_injector_gui.py` 为兼容入口） | 可用 |
+| 打包：目录模式、关闭 UPX、x64 | 可用；32 位构建待验证 |
 
 ## 环境要求
 
@@ -200,7 +198,7 @@ uint32_t PyInjector_Ping(uint32_t challenge)
 }
 ```
 
-这些导出都是可选的。目前工具只会调用 `PyInjector_Ping`；头文件里约定的 `PyInjector_OnInject`、`PyInjector_OnEject`、`PyInjector_Log` 留给调试套件（阶段 4）使用。
+这些导出都是可选的。`PyInjector_Ping` 用于 L2 握手；`PyInjector_Log` 已经接上日志通道（`pyinjector log`）；`PyInjector_OnInject` / `PyInjector_OnEject` 还没有被调用。
 
 编译靶场需要 CMake 和 Visual Studio 的「使用 C++ 的桌面开发」组件：
 
@@ -228,12 +226,20 @@ pyinjector launch samples\build\x64\Release\target.exe --mitigation acg --dll sa
 | `eject` | 可用 | 卸载：远程调用 `FreeLibrary`，再核对模块确实消失 |
 | `launch` | 可用 | 启动目标，可加缓解策略或挂起创建，可随即注入 |
 | `history` | 可用 | 查看注入历史；`--replay <DLL 路径或目标名>` 显示那条记录的完整报告 |
-| `call` | 阶段 4 | 远程调用目标内 DLL 的导出函数 |
-| `log` | 阶段 4 | 跟踪 DLL 写到日志通道的日志 |
-| `watch` | 阶段 4 | 等待某个进程出现后自动注入 |
-| `gui` | 阶段 6 | 打开新的图形界面 |
+| `call` | 可用 | 远程调用目标内 DLL 的导出函数（整数、`s:` UTF-16、`a:` ANSI 字符串） |
+| `log` | 可用 | 跟踪 DLL 写到日志通道的日志（`--timeout` 限时） |
+| `watch` | 可用 | 等待某个进程出现后自动注入 |
+| `gui` | 可用 | 打开新的图形界面 |
 
 历史记录保存在 `%APPDATA%\py-dll-injector\history.jsonl`。
+
+## 已知限制
+
+- **反射式注入（R11）未实现**：需要 DLL 自带可用的反射加载器；项目自带的示例加载器仍在导入解析阶段崩溃，所以这个配方暂时不提供，也不会在预检里出现。
+- **崩溃归因只到退出码**：能给出「访问冲突 / 栈溢出 / DLL 初始化失败」等含义，但没有查询 WER 事件、也没有定位到故障模块与偏移。
+- **手动映射（R10）** 拒绝带 TLS 回调的 DLL 与开启 CFG 的目标。
+- **32 位打包** 还没有验证：本机没有 32 位 Python；32 位工具本身（用 32 位 Python 运行）也未实测。
+- **跨位数**：R5（APC）、R8（钩子）、R6（Early Bird）不支持 64 位工具注入 32 位目标，预检会说明原因。
 
 ## 项目结构
 
@@ -246,10 +252,11 @@ py_dll_injector/          注入内核与命令行
   report.py  log.py       报告模型与日志
   guard.py  diagnose.py   护栏与错误码决策树
   launcher.py  shellcode.py  history.py  cli.py
+  pipe.py  remote.py  mapper.py  recommend.py  gui.py
 samples/                  靶场源码与 SDK
 tools/build_samples.py    编译靶场
 tests/unit  tests/e2e     单元测试与真实注入的端到端测试
-dll_injector_gui.py       旧版图形界面（见下文）
+dll_injector_gui.py       兼容入口（等价于 pyinjector gui）
 ```
 
 ## 开发与测试
@@ -276,26 +283,19 @@ $env:PYINJECTOR_E2E="1"; python -m pytest tests/e2e     # PowerShell
 - Python 3.9 / 3.11 / 3.13 各自的单元测试；
 - 编译靶场样例后做真实注入的端到端测试，最后跑一次自检。
 
-## 旧版图形界面（`dll_injector_gui.py`）
-
-仓库里最初的那个单文件图形界面，目前**原样保留**，还没有按新内核重写（计划在阶段 6）。
+## 图形界面
 
 ```bash
-python -m pip install -r requirements.txt
-python dll_injector_gui.py
+pyinjector gui              # 打开界面
+pyinjector gui --pid 1234   # 打开并预选目标
 ```
 
-界面包括进程列表（PID、名称、CPU 与内存占用）、DLL 选择、注入方式选择和操作日志；启动时会检测是否以管理员身份运行。
+界面分六个区域：进程列表（PID、位数、路径）、DLL 选择、预检与配方、执行、结果、日志。
+预检、注入、卸载都在后台线程执行，注入期间窗口仍然可以操作。
 
-需要如实说明的是，代码审查发现它有不少问题，记录在 [项目方案.md](项目方案.md) 第 2 节，其中影响最大的是：
-
-- **「反射式注入」实际上不能工作**：它把磁盘上的 DLL 文件原样写进目标后直接跳到入口点，没有做节区映射、导入表和重定位，DLL 跑不起来，界面却提示成功。
-- **失败会报成成功**：注入后既不读线程退出码，也不核对模块列表，`LoadLibrary` 失败时照样显示「注入成功」。
-- **「CreateThread 注入」和「NtCreateThreadEx 注入」名不副实**：前者是常规注入的别名，后者的文档字符串写着「未完全实现，当前使用 CreateRemoteThread 替代实现」。
-- **不检查位数，路径编码也不对**：64 位工具注入 32 位进程会跳到错误地址；路径按 UTF-8 交给 `LoadLibraryA`，含中文的路径找不到文件。
-- **申请 `PROCESS_ALL_ACCESS`**，对权限受限的目标会被整体拒绝；远程内存从不释放。
-
-需要可靠的结果时请用命令行 `pyinjector`。打包旧版界面可以用 `pyinstaller dll_injector_gui.spec`，但它的配置是单文件加 UPX，正是容易被报毒的形式。
+`dll_injector_gui.py` 现在只是一个兼容入口（等价于 `pyinjector gui`）。最早的旧版界面
+是一个独立实现，代码审查发现的问题记录在 [项目方案.md](项目方案.md) 第 2 节；它已经被
+新界面取代，旧版的问题不再存在——现在界面和命令行走的是同一个内核。
 
 ## 文档
 
