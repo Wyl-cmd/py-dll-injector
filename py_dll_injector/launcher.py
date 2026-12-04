@@ -95,21 +95,21 @@ def mitigation_mask(names: list[str] | tuple[str, ...]) -> int:
 
 
 def wait_ready(pid: int, timeout: float = 5.0) -> bool:
-    """等目标加载器把模块链建好。
+    """等目标的加载器就绪（kernel32 已在模块链上）。
 
-    刚 ``CreateProcessW`` 出来的进程会有一小段时间枚举不到模块；这段时间里注入拿不到
-    ``LoadLibraryW`` 的地址，会误判成「目标模块列表为空」。
+    刚 ``CreateProcessW`` 出来的进程头几毫秒枚举不到模块，之后还可能枚举到不完整的列表；
+    这段时间里注入拿不到 ``LoadLibraryW`` 的地址，会误判成「目标里没有 kernel32」。
     """
     from . import target
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            if target.modules_of(pid):
+            if target.loader_ready(target.modules_of(pid)):
                 return True
         except target.TargetError:
             pass
-        time.sleep(0.05)
+        time.sleep(0.01)
     return False
 
 

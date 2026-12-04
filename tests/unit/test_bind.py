@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import unittest
 from ctypes import wintypes as wt
+from typing import Any
 
 from py_dll_injector.winapi import INVALID_HANDLE_VALUE, ApiUnavailable, api, define, is_success
 from py_dll_injector.winapi._bind import PVOID, SIZE_T, SUCCESS_KINDS
@@ -62,8 +63,14 @@ class ResolutionTest(unittest.TestCase):
     def test_missing_api_is_reported_not_raised_by_available(self) -> None:
         decl = define("NoSuchExport_1234567890", wt.BOOL, [], modules=("kernel32",))
         self.assertFalse(decl.available())
+        self.assertEqual(decl.module, "")
+
+        def resolve() -> Any:
+            return decl.fn
+
+        # 只有真正去调用（取 fn）时才抛异常，调用方可以按需选择
         with self.assertRaises(ApiUnavailable) as ctx:
-            decl.fn
+            resolve()
         self.assertIn("NoSuchExport_1234567890", str(ctx.exception))
 
     def test_missing_api_call_returns_result(self) -> None:

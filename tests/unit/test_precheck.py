@@ -135,6 +135,32 @@ class ShellcodeTest(unittest.TestCase):
         self.assertEqual(call_export_stub(32, 0x11223344, 0)[-2:], b"\xFF\xE0")
 
 
+class LoaderReadyTest(unittest.TestCase):
+    """加载器就绪以 kernel32 是否在链上为准，而不是「列表非空」。
+
+    回归背景：进程刚启动的 2–3 毫秒内模块链还在建立，偶尔会枚举到不含 kernel32 的
+    不完整列表；只看「非空」会让注入报「目标里没有加载 kernel32.dll」（偶发失败）。
+    """
+
+    @staticmethod
+    def _modules(*names: str) -> list[target.Module]:
+        return [target.Module(name=name, path=f"C:\\x\\{name}", base=0x180000000, size=0x1000) for name in names]
+
+    def test_empty_is_not_ready(self) -> None:
+        self.assertFalse(target.loader_ready([]))
+
+    def test_partial_list_without_kernel32_is_not_ready(self) -> None:
+        modules = self._modules("cmd.exe", "ntdll.dll")
+        self.assertTrue(modules)
+        self.assertFalse(target.loader_ready(modules))
+
+    def test_kernel32_present_is_ready(self) -> None:
+        self.assertTrue(target.loader_ready(self._modules("cmd.exe", "ntll.dll", "KERNEL32.DLL")))
+
+    def test_name_match_is_case_insensitive(self) -> None:
+        self.assertTrue(target.loader_ready(self._modules("kernel32.dll")))
+
+
 class BitnessMappingTest(unittest.TestCase):
     def test_machine_constants(self) -> None:
         self.assertEqual(target.BITS_BY_MACHINE[0x014C], 32)

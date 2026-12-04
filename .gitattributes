@@ -8,3 +8,7 @@
 *.toml text eol=lf
 *.spec text eol=lf
 *.ico binary
+
+# 仓库原有的这个文件在历史里是 CRLF：保持原样，不做行尾转换。
+# 否则下次改动它时整个文件的行尾都会被一起改写，diff 里全是无关改动。
+dll_injector_gui.spec -text

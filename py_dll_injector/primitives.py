@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import ctypes
 import time
+from collections.abc import Iterable
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
-from typing import Iterable
 
 import psutil
 
-from . import pe
+from . import pe, target
 from .target import Module, TargetProfile
 from .winapi import api
 
@@ -254,15 +254,26 @@ def write_and_run(handle: int, code: bytes, parameter: bytes, timeout: float, pu
             free_quietly(handle, allocation, notes)
 
 
-def remote_export(profile: TargetProfile, module_name: str, function: str, _depth: int = 0) -> int:
+def remote_export(
+    profile: TargetProfile, module_name: str, function: str, _depth: int = 0, _refreshed: bool = False
+) -> int:
     """取目标进程内某个导出的地址。
 
     同位数与跨位数走同一条路径：目标里的模块基址 + 该模块在磁盘上的导出 RVA。
     这样不依赖本进程的模块布局，32 位目标也能正确取到 32 位函数地址。
+
+    画像里的模块列表可能采集得偏早（刚启动的进程会枚举到不完整的列表），
+    所以找不到模块时会重新枚举一次再找。
     """
     if _depth > 8:
         raise PrimitiveError("remote_export", 0, f"导出转发链过深：{module_name}!{function}")
     module = profile.module_named(module_name)
+    if module is None and not _refreshed:
+        try:
+            profile.modules = target.modules_of(profile.pid)
+        except target.TargetError:
+            pass
+        return remote_export(profile, module_name, function, _depth, True)
     if module is None:
         if not profile.modules:
             raise PrimitiveError(
@@ -277,7 +288,7 @@ def remote_export(profile: TargetProfile, module_name: str, function: str, _dept
         if "." not in forwarder:
             raise PrimitiveError("remote_export", 0, f"{module_name}!{function} 的转发目标无法解析：{forwarder}")
         target_module, target_function = forwarder.split(".", 1)
-        return remote_export(profile, target_module, target_function, _depth + 1)
+        return remote_export(profile, target_module, target_function, _depth + 1, True)
     if rva is None:
         raise PrimitiveError("remote_export", 0, f"{module_name} 没有导出 {function}")
     return module.base + rva

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .winapi import ARCHITECTURES, SYSTEM_INFO, api
-from .winapi._bind import Api, ApiUnavailable
+from .winapi._bind import Api
 
 #: 支持范围的下界：Windows 10 2004（项目方案 D2）
 MIN_SUPPORTED_BUILD = 19041
@@ -159,11 +159,8 @@ def collect() -> EnvironmentReport:
 
 
 def _module_of(decl: Api) -> str:
-    try:
-        decl.fn
-    except ApiUnavailable:
-        return ""
-    return decl.module
+    """接口解析到的模块名；解析不到返回空串。"""
+    return decl.module if decl.available() else ""
 
 
 def _is_admin() -> bool:

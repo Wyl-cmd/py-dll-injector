@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import ctypes
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 SIZE_T = ctypes.c_size_t
 PVOID = ctypes.c_void_p
@@ -167,10 +168,12 @@ class Api:
         return self._module
 
     def available(self) -> bool:
-        try:
-            self.fn
-        except ApiUnavailable:
-            return False
+        """这个接口在当前系统上能否解析到。"""
+        if self._fn is None:
+            try:
+                self._resolve()
+            except ApiUnavailable:
+                return False
         return True
 
     def call(self, *args: Any, kind: str | None = None) -> CallResult:

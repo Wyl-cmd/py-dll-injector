@@ -9,9 +9,9 @@ from __future__ import annotations
 import ctypes
 import os
 import time
+from collections.abc import Iterable
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
-from typing import Iterable
 
 import psutil
 
@@ -35,6 +35,11 @@ TOKEN_INTEGRITY_LEVEL_CLASS = 25
 
 TH32CS_SNAPMODULE = 0x00000008
 TH32CS_SNAPMODULE32 = 0x00000010
+
+#: ERROR_BAD_LENGTH：模块链正在变化，重试即可
+ERROR_BAD_LENGTH = 24
+#: 加载器就绪的判据：这个模块已在链上，就说明可以取 kernel32 里的函数地址了
+LOADER_READY_MODULE = "kernel32.dll"
 
 IMAGE_FILE_MACHINE_I386 = 0x014C
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
@@ -320,28 +325,48 @@ def policies_of_handle(handle: int) -> dict[str, bool]:
     }
 
 
-def modules_of(pid: int) -> list[Module]:
-    """枚举目标模块。用 SNAPMODULE|SNAPMODULE32，64 位进程也能看到 WOW64 目标的 32 位模块。"""
-    snapshot = api.CreateToolhelp32Snapshot.call(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
-    if not snapshot.ok:
-        raise TargetError(f"无法枚举进程 {pid} 的模块：错误码 {snapshot.error}")
-    handle = int(snapshot.value)
-    try:
-        entry = MODULEENTRY32W()
-        entry.dwSize = ctypes.sizeof(MODULEENTRY32W)
-        first = api.Module32FirstW.call(handle, ctypes.byref(entry))
-        if not first.ok:
-            raise TargetError(f"模块枚举失败：错误码 {first.error}")
-        modules = [_module_from_entry(entry)]
-        while api.Module32NextW.call(handle, ctypes.byref(entry)).ok:
-            modules.append(_module_from_entry(entry))
-        return modules
-    finally:
-        api.CloseHandle.call(handle)
+def modules_of(pid: int, attempts: int = 5) -> list[Module]:
+    """枚举目标模块。用 SNAPMODULE|SNAPMODULE32，64 位进程也能看到 WOW64 目标的 32 位模块。
+
+    模块链正在变化时快照会以 ERROR_BAD_LENGTH 失败，文档要求重试，所以这里最多试 ``attempts`` 次。
+    其它错误（进程不存在 18、模块链未建立 299）直接抛出，由调用方决定是等待还是报错。
+    """
+    error = 0
+    for attempt in range(max(1, attempts)):
+        snapshot = api.CreateToolhelp32Snapshot.call(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+        if not snapshot.ok:
+            error = snapshot.error
+        else:
+            handle = int(snapshot.value)
+            try:
+                entry = MODULEENTRY32W()
+                entry.dwSize = ctypes.sizeof(MODULEENTRY32W)
+                first = api.Module32FirstW.call(handle, ctypes.byref(entry))
+                if first.ok:
+                    modules = [_module_from_entry(entry)]
+                    while api.Module32NextW.call(handle, ctypes.byref(entry)).ok:
+                        modules.append(_module_from_entry(entry))
+                    return modules
+                error = first.error
+            finally:
+                api.CloseHandle.call(handle)
+        if error != ERROR_BAD_LENGTH or attempt == attempts - 1:
+            break
+        time.sleep(0.02)
+    raise TargetError(f"无法枚举进程 {pid} 的模块：错误码 {error}")
 
 
 def _module_from_entry(entry: MODULEENTRY32W) -> Module:
     return Module(name=entry.szModule, path=entry.szExePath, base=entry.base, size=int(entry.modBaseSize))
+
+
+def loader_ready(modules: list[Module]) -> bool:
+    """加载器是否已就绪：``kernel32.dll`` 已在模块链上。
+
+    进程刚启动的 2–3 毫秒内模块链还不存在（枚举报 18 或 299），建立过程中还可能枚举到
+    **不完整**的列表。注入要取 kernel32 里的函数地址，所以以它为准，不能只看「列表非空」。
+    """
+    return any(module.name.lower() == LOADER_READY_MODULE for module in modules)
 
 
 def session_of(pid: int) -> int:
@@ -361,8 +386,9 @@ def user_of(pid: int) -> str:
 def profile(pid: int, *, with_modules: bool = True, wait_modules: float = 0.0) -> TargetProfile:
     """采集一个进程的画像。
 
-    ``wait_modules`` 大于 0 时，会在该时长内等待加载器建立模块链——刚启动的进程和
-    挂起创建的进程都会有一段时间枚举不到模块，此时拿到空列表会让后续取函数地址失败。
+    ``wait_modules`` 大于 0 时，会在该时长内等到加载器就绪（见 :func:`loader_ready`）——
+    刚启动的进程有 2–3 毫秒枚举不到模块，还可能枚举到不完整的列表；
+    挂起创建的进程则一直没有模块链。等到超时就带着现有结果返回，由调用方处理。
     """
     try:
         process = psutil.Process(pid)
@@ -404,9 +430,9 @@ def profile(pid: int, *, with_modules: bool = True, wait_modules: float = 0.0) -
                 # 这不是致命错误：调用方应先恢复进程再核对模块。
                 result.modules = []
                 result.modules_ok = False
-            if result.modules or time.monotonic() >= deadline:
+            if loader_ready(result.modules) or time.monotonic() >= deadline:
                 break
-            time.sleep(0.05)
+            time.sleep(0.01)
     return result
 
 

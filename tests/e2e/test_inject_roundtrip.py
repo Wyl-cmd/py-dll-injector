@@ -53,7 +53,8 @@ class Child:
                 raise RuntimeError(f"子进程提前退出：{command[0]}")
             try:
                 profile = target.profile(self.pid)
-                if profile.modules_ok and profile.modules:
+                # 以 kernel32 已在模块链上为准；只看「列表非空」会撞上加载器还没建完的窗口
+                if profile.modules_ok and target.loader_ready(profile.modules):
                     return
             except target.TargetError:
                 pass

@@ -420,7 +420,8 @@ def eject(pid: int, dll_path: str, timeout: float = 10.0) -> InjectionReport:
     started = time.perf_counter()
     report = InjectionReport(pid=pid, dll=os.path.abspath(dll_path), recipe="卸载（FreeLibrary）")
     try:
-        profile = target.profile(pid)
+        # 等加载器就绪：目标若是刚启动的，模块链可能还没建完
+        profile = target.profile(pid, wait_modules=1.0)
     except TargetError as exc:
         report.failure = Failure.blocked(str(exc))
         report.elapsed_ms = _elapsed(started)
@@ -480,5 +481,5 @@ def _module_still_present(pid: int, dll_path: str) -> bool:
 
 
 def describe_target(pid: int) -> TargetProfile:
-    """给 inspect 命令用。"""
-    return target.profile(pid)
+    """给 inspect 命令用。稍等加载器，避免刚启动的目标显示不出模块。"""
+    return target.profile(pid, wait_modules=0.5)

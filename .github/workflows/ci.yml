@@ -4,7 +4,24 @@ on:
   push:
   pull_request:
 
+permissions: contents: read
+
 jobs:
+  lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 安装 ruff
+        run: python -m pip install ruff
+
+      - name: 风格检查
+        run: python -m ruff check .
+
   test:
     runs-on: windows-latest
     strategy:
@@ -12,22 +29,28 @@ jobs:
       matrix:
         python: ["3.9", "3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
 
       - name: 安装
-        run: python -m pip install -e ".[dev]"
-
-      - name: 风格检查
-        run: python -m ruff check .
+        run: python -m pip install -e . pytest
 
       - name: 单元测试
         run: python -m pytest tests/unit -v
 
-      - name: 端到端测试
+      - name: 构建靶场样例（x64 与 x86）
+        run: python tools/build_samples.py
+
+      - name: 给工作目录加 Defender 排除
+        # 端到端测试会做真实的 DLL 注入（只作用于测试自己启动的子进程）。
+        # 加排除是为了避免行为启发式让测试偶发失败；加不上也不影响继续。
+        continue-on-error: true
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE
+
+      - name: 端到端测试（真实注入）
         run: python -m pytest tests/e2e -v
         env:
           PYINJECTOR_E2E: "1"
