@@ -181,6 +181,49 @@ def _syswow64() -> str:
     return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "SysWOW64")
 
 
+def find_module(modules: Iterable[Module], path: str) -> Module | None:
+    """在模块列表里按路径找模块（不区分大小写）。
+
+    先按原样比较；不相等时再把 8.3 短路径名展开成真实路径比较。同一个文件可以有两种
+    写法：传进来的是 ``C:\\PROGRA~1\\x.dll``，目标里登记的可能是长路径名，反过来也一样。
+    只按字符串比较会把加载成功判成「模块没找到」。
+    """
+    wanted = _plain_path(path)
+    wanted_name = os.path.basename(wanted)
+    listed = [(_plain_path(module.path), module) for module in modules]
+    for candidate, module in listed:
+        if candidate == wanted:
+            return module
+    # 值得展开比较的候选：文件名相同（可能只是写法不同），或者任一侧带短名标记「~」
+    worth_resolving = any(
+        os.path.basename(candidate) == wanted_name or "~" in candidate or "~" in wanted
+        for candidate, _ in listed
+    )
+    if not worth_resolving:
+        return None
+    resolved_wanted = _resolved_path(wanted)
+    if resolved_wanted is None:
+        return None
+    for candidate, module in listed:
+        if _resolved_path(candidate) == resolved_wanted:
+            return module
+    return None
+
+
+def _plain_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path)).replace("/", "\\")
+
+
+def _resolved_path(path: str) -> str | None:
+    """展开短路径名与链接后的真实路径。网络路径不去解析：对端不可达时会卡很久。"""
+    if path.startswith("\\\\"):
+        return None
+    try:
+        return os.path.normcase(os.path.realpath(path))
+    except OSError:
+        return None
+
+
 def open_query(pid: int) -> int:
     """以最小权限打开目标，用于查询。调用方负责 CloseHandle。"""
     result = api.OpenProcess.call(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)

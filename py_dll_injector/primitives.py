@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import ctypes
 import time
-from collections.abc import Iterable
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
 
 import psutil
 
 from . import pe, target
-from .target import Module, TargetProfile
+from .target import TargetProfile
 from .winapi import api
 
 SIZE_T = ctypes.c_size_t
@@ -292,18 +291,6 @@ def remote_export(
     if rva is None:
         raise PrimitiveError("remote_export", 0, f"{module_name} 没有导出 {function}")
     return module.base + rva
-
-
-def find_module_by_path(modules: Iterable[Module], path: str) -> Module | None:
-    wanted = _normalize(path)
-    for module in modules:
-        if _normalize(module.path) == wanted:
-            return module
-    return None
-
-
-def _normalize(path: str) -> str:
-    return path.replace("/", "\\").lower()
 
 
 def settle(pid: int, seconds: float, poll: float = 0.25) -> tuple[bool, list[str]]:

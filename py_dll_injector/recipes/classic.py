@@ -52,6 +52,7 @@ class ClassicThread(Recipe):
             raise InjectionFailure("GetExitCodeThread", 0, "拿不到远程线程的退出码")
 
         code = thread.exit_code
+        ctx.report.exit_code = code
         ctx.logger.debug("step", "远程线程结束", tid=thread.tid, exit_code=code)
         # 不能用数值判断成败：退出码只有 32 位，成功加载的模块句柄低位可能带最高位
         # （实测 0xA2DB0000 就是 winmm.dll 的基址低位，看起来像 NTSTATUS）。

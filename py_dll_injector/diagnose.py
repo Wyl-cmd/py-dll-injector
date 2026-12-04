@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from . import primitives, shellcode
 from .primitives import PrimitiveError, Transaction
 from .report import Failure
-from .target import TargetProfile
+from .target import Module, TargetProfile
 
 
 def diagnose_load(
@@ -46,9 +48,43 @@ def diagnose_load(
     return (exit_code, "目标侧报告的加载失败原因")
 
 
-def explain_missing_module(dll_name: str, imports: list[str]) -> Failure:
-    """模块没出现在列表里时的说明。"""
+def explain_missing_module(
+    dll_name: str,
+    imports: list[str],
+    exit_code: int | None = None,
+    modules: Iterable[Module] = (),
+) -> Failure:
+    """加载函数没有报错，但模块没出现在目标里时的说明（项目方案 6.6 节：判失败，转崩溃归因）。
+
+    把现场数据写进详情：线程退出码、目标当前的模块数、有没有同名模块。只说
+    「模块列表里没有 x.dll」没法区分「线程根本没执行加载」「加载时抛了异常」
+    「同名但是另一个文件」这三种情况。
+    """
     detail = f"目标模块列表里没有 {dll_name}"
     if imports:
         detail += f"；该 DLL 依赖 {', '.join(imports[:6])}"
-    return Failure.from_code("模块核对", 0, detail)
+    evidence: list[str] = []
+    if exit_code is not None:
+        evidence.append(f"加载线程退出码 0x{exit_code:08X}")
+    listed = list(modules)
+    if listed:
+        evidence.append(f"目标当前有 {len(listed)} 个模块")
+    same_name = [module for module in listed if module.name.lower() == dll_name.lower()]
+    same_base = [
+        module
+        for module in listed
+        if exit_code is not None and (module.base & 0xFFFFFFFF) == exit_code
+    ]
+    if same_base:
+        evidence.append("退出码与这个模块的基址低位相符，但文件名不同：" + "、".join(m.path for m in same_base))
+    if same_name:
+        evidence.append("目标里有同名模块，但路径不同：" + "、".join(m.path for m in same_name[:3]))
+        cause = "目标里已经有一个同名模块，但与要注入的不是同一个文件；要注入的这份没有被加载"
+    elif exit_code is not None and exit_code >= 0xC0000000:
+        cause = "远程线程以异常码结束：DLL 在加载期间抛了异常，或者取到的加载函数地址不对"
+    else:
+        cause = "加载函数返回了非空，模块却没有留在目标里：多半是远程线程没有真正完成加载（取到的函数地址不对）"
+    action = "用 -v 查看每次 API 调用；用 inspect 查看目标当前的模块列表；确认 DLL 与目标位数一致"
+    if evidence:
+        detail += "；" + "；".join(evidence)
+    return Failure(api="模块核对", code=0, info=None, detail=detail, custom_cause=cause, custom_action=action)

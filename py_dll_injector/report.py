@@ -159,6 +159,8 @@ class InjectionReport:
     level: Level = Level.NONE
     min_success_level: Level = Level.L1
     module_base: int | None = None
+    #: 加载线程的退出码（只有 32 位；成败不靠它判断，只在模块没落位时作为现场数据）
+    exit_code: int | None = None
     validation: dict[str, str] = field(default_factory=dict)
     steps: list[Step] = field(default_factory=list)
     attempts: list[dict[str, Any]] = field(default_factory=list)
@@ -204,6 +206,8 @@ class InjectionReport:
             "dll_sha256": self.dll_sha256,
             "module_base": self.module_base,
             "module_base_hex": f"0x{self.module_base:X}" if self.module_base else "",
+            "exit_code": self.exit_code,
+            "exit_code_hex": f"0x{self.exit_code:08X}" if self.exit_code is not None else "",
             "validation": self.validation,
             "steps": [s.to_dict() for s in self.steps],
             "attempts": self.attempts,

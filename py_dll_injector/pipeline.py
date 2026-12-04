@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Callable
 
@@ -187,15 +188,25 @@ def _recipe_options(profile: TargetProfile, info: DllInfo | None, dll_path: str)
 
 
 def module_by_path(profile: TargetProfile, dll_path: str) -> Module | None:
-    wanted = _normalize(dll_path)
-    for module in profile.modules:
-        if _normalize(module.path) == wanted:
+    """目标模块列表里对应这个 DLL 文件的模块；路径写法不同（短名 / 长名）也能对上。"""
+    return target.find_module(profile.modules, dll_path)
+
+
+def module_by_returned_handle(
+    modules: Iterable[Module], dll_path: str, exit_code: int | None
+) -> Module | None:
+    """路径对不上时的另一条证据：``LoadLibrary`` 的返回值就是模块基址。
+
+    远程线程的退出码是这个基址的低 32 位。同时要求文件名一致，避免与低 32 位恰好
+    相同的别的模块混淆。
+    """
+    if exit_code is None:
+        return None
+    wanted = os.path.basename(dll_path).lower()
+    for module in modules:
+        if (module.base & 0xFFFFFFFF) == exit_code and module.name.lower() == wanted:
             return module
     return None
-
-
-def _normalize(path: str) -> str:
-    return os.path.normcase(os.path.abspath(path)).replace("/", "\\")
 
 
 def inject(request: InjectionRequest) -> InjectionReport:
@@ -322,12 +333,16 @@ def _verify(
         return
     ctx.profile.modules = modules
     module = module_by_path(ctx.profile, ctx.dll_path)
+    if module is None:
+        module = module_by_returned_handle(modules, ctx.dll_path, report.exit_code)
+        if module is not None:
+            report.warnings.append(f"目标登记的模块路径是另一种写法：{module.path}")
 
     report.mark(Level.L0, PASSED)
     if module is None:
         report.mark(Level.L1, FAILED)
         report.failure = diagnose.explain_missing_module(
-            os.path.basename(ctx.dll_path), ctx.dll.imports
+            os.path.basename(ctx.dll_path), ctx.dll.imports, report.exit_code, modules
         )
         return
     report.module_base = module.base
@@ -471,10 +486,9 @@ def eject(pid: int, dll_path: str, timeout: float = 10.0) -> InjectionReport:
 
 
 def _module_still_present(pid: int, dll_path: str) -> bool:
-    wanted = _normalize(dll_path)
     for _ in range(MODULE_POLL_ATTEMPTS):
         modules = target.modules_of(pid)
-        if not any(_normalize(module.path) == wanted for module in modules):
+        if target.find_module(modules, dll_path) is None:
             return False
         time.sleep(MODULE_POLL_INTERVAL)
     return True

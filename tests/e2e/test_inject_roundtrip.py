@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ import sys
 import tempfile
 import time
 import unittest
+from ctypes import wintypes
+from unittest import mock
 
 import psutil
 
@@ -34,6 +37,15 @@ def _skip_reason() -> str | None:
 
 
 REASON = _skip_reason()
+
+
+def _short_path(path: str) -> str:
+    """8.3 短路径名；本机这个卷不生成短名时返回原路径。"""
+    buffer = ctypes.create_unicode_buffer(1024)
+    get_short = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    get_short.restype = wintypes.DWORD
+    return buffer.value if get_short(path, buffer, len(buffer)) else path
 
 
 class Child:
@@ -87,35 +99,77 @@ class InjectRoundTripTest(unittest.TestCase):
         self.child.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
+    def evidence(self) -> str:
+        """断言失败时附上目标的完整模块列表。
+
+        有些问题只在 CI 机器上出现、开发机上复现不了；失败信息里没有模块列表就没法定位。
+        """
+        try:
+            modules = target.modules_of(self.child.pid)
+        except target.TargetError as exc:
+            return f"\n目标模块列表读不出来：{exc}"
+        lines = [f"  0x{module.base:X}  {module.name}  {module.path}" for module in modules]
+        return "\n目标模块列表：\n" + "\n".join(lines)
+
     def test_inject_reaches_l1_with_matching_base(self) -> None:
         report = pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.5))
-        self.assertTrue(report.ok, msg=report.render())
+        self.assertTrue(report.ok, msg=report.render() + self.evidence())
         self.assertGreaterEqual(report.level, pipeline.Level.L1)
         self.assertIsNotNone(report.module_base)
         module = target.profile(self.child.pid).module_named(os.path.basename(self.dll))
-        self.assertIsNotNone(module)
+        self.assertIsNotNone(module, msg=self.evidence())
         self.assertEqual(report.module_base, module.base)
         self.assertTrue(self.child.alive())
 
     def test_chinese_path_loads(self) -> None:
         self.assertIn("注入测试", self.dll)
         report = pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.2))
-        self.assertTrue(report.ok, msg=report.render())
+        self.assertTrue(report.ok, msg=report.render() + self.evidence())
+
+    def test_short_path_form_finds_module(self) -> None:
+        """同一个文件用 8.3 短路径名指定时，落位核对也必须对得上。
+
+        CI 的临时目录本身就是短名写法（``C:\\Users\\RUNNER~1\\...``）。本机不生成短名时跳过。
+        """
+        short = _short_path(self.dll)
+        if os.path.normcase(short) == os.path.normcase(self.dll):
+            self.skipTest("本机不生成 8.3 短路径名")
+        report = pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=short, settle=0.2))
+        self.assertTrue(report.ok, msg=report.render() + self.evidence())
+
+    def test_l1_falls_back_to_returned_handle_when_path_differs(self) -> None:
+        """目标登记的路径与传入写法对不上时，落位核对改用 LoadLibrary 的返回值判定。
+
+        本机复现不出真实的写法差异（CI 上才有），所以这里让路径核对一律落空，
+        用真实注入验证兜底：结果仍应是成功，并提醒路径写法不同。
+        """
+        with mock.patch.object(pipeline, "module_by_path", return_value=None):
+            report = pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.2))
+        self.assertTrue(report.ok, msg=report.render() + self.evidence())
+        self.assertTrue(any("另一种写法" in warning for warning in report.warnings), msg=report.warnings)
 
     def test_repeat_inject_warns_about_refcount(self) -> None:
         pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.2))
         second = pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.2))
-        self.assertTrue(any("已在目标中加载" in warning for warning in second.warnings), msg=second.warnings)
+        self.assertTrue(
+            any("已在目标中加载" in warning for warning in second.warnings),
+            msg=second.render() + self.evidence(),
+        )
 
     def test_eject_reports_refcount_then_succeeds(self) -> None:
         pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.2))
         pipeline.inject(InjectionRequest(pid=self.child.pid, dll_path=self.dll, settle=0.2))
         first = pipeline.eject(self.child.pid, self.dll)
         self.assertFalse(first.ok, msg="引用计数为 2 时，一次卸载不应该判成功")
-        self.assertIn("引用计数", first.failure.detail if first.failure else "")
+        self.assertIn(
+            "引用计数",
+            first.failure.detail if first.failure else "",
+            msg=first.render() + self.evidence(),
+        )
         second = pipeline.eject(self.child.pid, self.dll)
-        self.assertTrue(second.ok, msg=second.render())
-        self.assertIsNone(target.profile(self.child.pid).module_named(os.path.basename(self.dll)))
+        self.assertTrue(second.ok, msg=second.render() + self.evidence())
+        gone = target.profile(self.child.pid).module_named(os.path.basename(self.dll))
+        self.assertIsNone(gone, msg=self.evidence())
 
 
 @unittest.skipIf(REASON is not None, REASON or "")
