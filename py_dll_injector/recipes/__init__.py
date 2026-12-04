@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .apc import ApcInjection
 from .base import (
     InjectionFailure,
     Recipe,
@@ -11,9 +12,22 @@ from .base import (
     register,
 )
 from .classic import ClassicThread
+from .hijack import ThreadHijack
+from .hook import HookInjection
+from .launch import EarlyBird, LaunchAndInject
+from .loader_threads import NtCreateThread, RtlCreateUserThread
+from .native import NativeLoaderStub
 
 __all__ = [
+    "ApcInjection",
     "ClassicThread",
+    "EarlyBird",
+    "HookInjection",
+    "LaunchAndInject",
+    "NativeLoaderStub",
+    "NtCreateThread",
+    "RtlCreateUserThread",
+    "ThreadHijack",
     "InjectionFailure",
     "Recipe",
     "RecipeContext",

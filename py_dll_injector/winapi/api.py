@@ -39,6 +39,10 @@ VirtualProtectEx = define(
 WriteProcessMemory = define(
     "WriteProcessMemory", wt.BOOL, [wt.HANDLE, PVOID, PVOID, SIZE_T, ctypes.POINTER(SIZE_T)]
 )
+VirtualQueryEx = define(
+    "VirtualQueryEx", ctypes.c_size_t, [wt.HANDLE, PVOID, PVOID, ctypes.c_size_t],
+    modules=("kernel32", "kernelbase"), kind="always",
+)
 ReadProcessMemory = define(
     "ReadProcessMemory", wt.BOOL, [wt.HANDLE, PVOID, PVOID, SIZE_T, ctypes.POINTER(SIZE_T)]
 )
@@ -63,6 +67,34 @@ SuspendThread = define("SuspendThread", wt.DWORD, [wt.HANDLE], kind="dword")
 ResumeThread = define("ResumeThread", wt.DWORD, [wt.HANDLE], kind="dword")
 GetThreadContext = define("GetThreadContext", wt.BOOL, [wt.HANDLE, PVOID])
 SetThreadContext = define("SetThreadContext", wt.BOOL, [wt.HANDLE, PVOID])
+#: 跨位数（64 位工具操作 32 位目标里的线程）时必须用 Wow64 系列的上下文接口
+Wow64GetThreadContext = define(
+    "Wow64GetThreadContext", wt.BOOL, [wt.HANDLE, PVOID], modules=("kernel32", "kernelbase")
+)
+Wow64SetThreadContext = define(
+    "Wow64SetThreadContext", wt.BOOL, [wt.HANDLE, PVOID], modules=("kernel32", "kernelbase")
+)
+Wow64SuspendThread = define(
+    "Wow64SuspendThread", wt.DWORD, [wt.HANDLE], modules=("kernel32", "kernelbase"), kind="dword"
+)
+#: APC 投递：pfnAPC 是目标进程里的地址，dwData 是原样传给它的参数
+QueueUserAPC = define(
+    "QueueUserAPC", wt.DWORD, [PVOID, wt.HANDLE, SIZE_T], modules=("kernel32", "kernelbase"), kind="dword"
+)
+GetThreadId = define("GetThreadId", wt.DWORD, [wt.HANDLE], modules=("kernel32", "kernelbase"), kind="dword")
+#: R8：找出目标里带消息循环的窗口线程，并给它发一条空消息触发钩子
+EnumWindows = define("EnumWindows", wt.BOOL, [PVOID, SIZE_T], modules=("user32",))
+GetWindowThreadProcessId = define(
+    "GetWindowThreadProcessId", wt.DWORD, [wt.HWND, ctypes.POINTER(wt.DWORD)], modules=("user32",)
+)
+PostThreadMessageW = define(
+    "PostThreadMessageW", wt.BOOL, [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM], modules=("user32",)
+)
+SetWindowsHookExW = define(
+    "SetWindowsHookExW", wt.HANDLE, [ctypes.c_int, PVOID, wt.HMODULE, wt.DWORD], modules=("user32",), kind="handle"
+)
+UnhookWindowsHookEx = define("UnhookWindowsHookEx", wt.BOOL, [wt.HANDLE], modules=("user32",))
+LoadLibraryExW = define("LoadLibraryExW", wt.HMODULE, [wt.LPCWSTR, wt.HANDLE, wt.DWORD], kind="handle")
 
 # ---------------------------------------------------------------- 模块枚举
 
@@ -71,6 +103,9 @@ CreateToolhelp32Snapshot = define(
 )
 Module32FirstW = define("Module32FirstW", wt.BOOL, [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)])
 Module32NextW = define("Module32NextW", wt.BOOL, [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)])
+#: 线程枚举（R4、R5 需要先在目标里找到可挂起 / 可警醒的线程）
+Thread32First = define("Thread32First", wt.BOOL, [wt.HANDLE, PVOID])
+Thread32Next = define("Thread32Next", wt.BOOL, [wt.HANDLE, PVOID])
 # Toolhelp32 的模块名会丢掉系统代码页表示不了的字符，用它按基址向目标加载器取真实路径。
 # 返回长度，0 表示失败（不是 0xFFFFFFFF），所以调用方要看返回值本身
 K32GetModuleFileNameExW = define(
@@ -83,6 +118,7 @@ GetModuleHandleW = define("GetModuleHandleW", wt.HMODULE, [wt.LPCWSTR], kind="ha
 GetProcAddress = define("GetProcAddress", PVOID, [wt.HMODULE, wt.LPCSTR])
 LoadLibraryW = define("LoadLibraryW", wt.HMODULE, [wt.LPCWSTR], kind="handle")
 FreeLibrary = define("FreeLibrary", wt.BOOL, [wt.HMODULE])
+GetLastError = define("GetLastError", wt.DWORD, [], modules=("kernel32", "kernelbase"), kind="always")
 
 # ---------------------------------------------------------------- 缓解策略与令牌
 
@@ -112,6 +148,29 @@ NtQueryInformationProcess = define(
     [wt.HANDLE, wt.ULONG, PVOID, wt.ULONG, ctypes.POINTER(wt.ULONG)],
     modules=("ntdll",),
     kind="ntstatus",
+)
+#: R2：不经过 kernel32 的线程创建。参数表见 NTAPI 文档，最后一项 AttributeList 传空。
+NtCreateThreadEx = define(
+    "NtCreateThreadEx",
+    ctypes.c_long,
+    [PVOID, wt.DWORD, PVOID, wt.HANDLE, PVOID, PVOID, wt.ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID],
+    modules=("ntdll",),
+    kind="ntstatus",
+)
+#: R3：另一个原生线程创建接口，兼容性备选
+RtlCreateUserThread = define(
+    "RtlCreateUserThread",
+    ctypes.c_long,
+    [wt.HANDLE, PVOID, wt.BOOL, wt.ULONG, PVOID, PVOID, PVOID, PVOID, PVOID, PVOID],
+    modules=("ntdll",),
+    kind="ntstatus",
+)
+#: 阶段 5：手动映射时把映像登记到 x64 的异常表
+RtlAddFunctionTable = define(
+    "RtlAddFunctionTable", wt.BOOL, [PVOID, wt.DWORD, ctypes.c_uint64], modules=("ntdll", "kernelbase")
+)
+RtlDeleteFunctionTable = define(
+    "RtlDeleteFunctionTable", wt.BOOL, [PVOID], modules=("ntdll", "kernelbase")
 )
 RtlNtStatusToDosError = define(
     "RtlNtStatusToDosError", wt.ULONG, [ctypes.c_long], modules=("ntdll", "kernel32"), kind="always"

@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Callable
 
-from . import diagnose, guard, pe, primitives, recipes, signature, target
+from . import diagnose, guard, launcher, pe, primitives, recipes, recommend, signature, target
 from .log import Logger
 from .pe import DllInfo, PeError
 from .primitives import PrimitiveError, Transaction
@@ -182,9 +182,12 @@ def _recipe_options(profile: TargetProfile, info: DllInfo | None, dll_path: str)
     )
     options = []
     for recipe in recipes.all_recipes():
+        if recipe.launch_only:
+            options.append(RecipeOption(recipe.id, recipe.name, False, "需要由本工具启动目标（launch）"))
+            continue
         usable, reason = recipe.supports(ctx)
         options.append(RecipeOption(recipe.id, recipe.name, usable, reason))
-    return options
+    return recommend.order(options)
 
 
 def module_by_path(profile: TargetProfile, dll_path: str) -> Module | None:
@@ -242,6 +245,12 @@ def inject(request: InjectionRequest) -> InjectionReport:
         report.failure = Failure.blocked(
             f"没有可用的配方（指定的方式：{request.method}）", "用 check 命令查看每个配方不可用的原因"
         )
+        report.elapsed_ms = _elapsed(started)
+        return report
+    # 显式指定配方时也要尊重它自己的前置条件：跨位数 APC / 钩子这类组合会直接崩目标
+    chosen = next((option for option in pre.recipes if option.recipe_id == recipe.id), None)
+    if chosen is not None and not chosen.usable:
+        report.failure = Failure.blocked(f"{recipe.id} 不可用：{chosen.reason}", "换一个配方，或按提示处理后重试")
         report.elapsed_ms = _elapsed(started)
         return report
     report.recipe = recipe.describe()
@@ -340,7 +349,9 @@ def _verify(
         if module is not None:
             report.warnings.append(f"目标登记的模块路径是另一种写法：{module.path}")
 
-    report.mark(Level.L0, PASSED)
+    # 没有「远程调用返回」这一步的配方（劫持、APC、钩子、Early Bird）自己标了跳过
+    if Level.L0.name not in report.validation:
+        report.mark(Level.L0, PASSED)
     if module is None:
         report.mark(Level.L1, FAILED)
         report.failure = diagnose.explain_missing_module(
@@ -499,3 +510,142 @@ def _module_still_present(pid: int, dll_path: str) -> bool:
 def describe_target(pid: int) -> TargetProfile:
     """给 inspect 命令用。稍等加载器，避免刚启动的目标显示不出模块。"""
     return target.profile(pid, wait_modules=0.5)
+
+
+def launch_and_inject(
+    exe: str,
+    args: str = "",
+    dll_path: str = "",
+    *,
+    method: str = "auto",
+    mitigations: list[str] | tuple[str, ...] = (),
+    timeout: float = 10.0,
+    settle: float = 1.0,
+    no_window: bool = True,
+    suspended: bool = False,
+    confirm_name: str = "",
+    logger: Logger | None = None,
+) -> tuple[InjectionReport, launcher.Launched]:
+    """启动目标并按需注入。返回（报告, 启动结果）；调用方负责 ``Launched.close()``。
+
+    ``method`` 为 auto / R6 / R7 时先挂起创建，等 DLL 落位后再恢复主线程；
+    其余方法按普通方式启动，加载器就绪后走与 ``inject`` 相同的流程。
+    """
+    started = time.perf_counter()
+    choice = method.lower()
+    if suspended and choice not in ("auto", "r6", "r7"):
+        launched = launcher.launch(exe, args, suspended=False, mitigations=mitigations, no_window=no_window)
+        report = InjectionReport(pid=launched.pid, target=os.path.basename(exe))
+        report.failure = Failure.blocked(
+            f"挂起创建时不能用 {method}：它的前提是加载器已就绪",
+            "挂起创建请用 R6（Early Bird）或 R7（启动并注入），或去掉 --suspended",
+        )
+        report.elapsed_ms = _elapsed(started)
+        return (report, launched)
+    launch_time = choice in ("r6", "r7") or (choice == "auto" and suspended and bool(dll_path))
+    launched = launcher.launch(exe, args, suspended=launch_time, mitigations=mitigations, no_window=no_window)
+    report = InjectionReport(pid=launched.pid, target=os.path.basename(exe))
+    if not dll_path:
+        report.elapsed_ms = _elapsed(started)
+        return (report, launched)
+
+    report.dll = os.path.abspath(dll_path)
+    try:
+        if not launch_time:
+            report = inject(
+                InjectionRequest(pid=launched.pid, dll_path=dll_path, method=method, timeout=timeout, settle=settle)
+            )
+            report.target = os.path.basename(exe)
+            return (report, launched)
+        _launch_time_inject(launched, report, dll_path, method, timeout, settle, confirm_name, logger, started)
+    except (PeError, launcher.LaunchError) as exc:
+        report.failure = Failure.blocked(str(exc))
+    finally:
+        if launched.suspended:
+            launched.resume()
+    report.elapsed_ms = _elapsed(started)
+    return (report, launched)
+
+
+def _launch_time_inject(
+    launched: launcher.Launched,
+    report: InjectionReport,
+    dll_path: str,
+    method: str,
+    timeout: float,
+    settle: float,
+    confirm_name: str,
+    logger: Logger | None,
+    started: float,
+) -> None:
+    try:
+        info = pe.analyze(dll_path)
+    except PeError as exc:
+        report.failure = Failure.blocked(f"DLL 无法解析：{exc}")
+        return
+    try:
+        profile = target.profile(launched.pid, with_modules=False)
+    except TargetError as exc:
+        report.failure = Failure.blocked(f"目标不可用：{exc}")
+        return
+    report.target = profile.name
+    report.target_bits = profile.bits
+    report.dll_sha256 = info.sha256
+
+    pre = PreCheckReport()
+    pre.target = profile.to_dict()
+    _check_dll(info, profile, pre, dll_path)
+    verdict = guard.check_profile(profile)
+    if verdict.denied:
+        pre.block(f"护栏拒绝：{verdict.reason}")
+    elif verdict.needs_confirmation and confirm_name.lower() != profile.name.lower():
+        pre.block(f"需要确认：{verdict.reason}")
+    report.warnings.extend(pre.warnings)
+    if pre.blockers:
+        report.failure = Failure.blocked(pre.blockers[0], "按预检提示处理后重试")
+        return
+
+    recipe_id = "R6" if method.lower() == "r6" else "R7"
+    recipe = recipes.get(recipe_id)
+    report.recipe = recipe.describe()
+    report.recipe_id = recipe.id
+    report.min_success_level = Level.L2 if info.sdk_exports else Level.L1
+
+    found = target.find_export_by_scan(launched.pid, "LdrLoadDll", profile.bits)
+    if found is None:
+        report.failure = Failure.blocked("目标里找不到 ntdll!LdrLoadDll，无法在加载器就绪前注入")
+        return
+    ldr_address = found[0] + found[1]
+
+    try:
+        handle = primitives.open_process(launched.pid)
+    except PrimitiveError as exc:
+        report.failure = Failure.from_code(exc.api, exc.code, exc.detail)
+        return
+
+    txn = Transaction(pid=launched.pid)
+    ctx = RecipeContext(
+        profile=profile,
+        dll=info,
+        dll_path=os.path.abspath(dll_path),
+        handle=handle,
+        txn=txn,
+        logger=logger or Logger(),
+        timeout=timeout,
+        report=report,
+        launch=launched,
+        ldr_load_dll=ldr_address,
+    )
+    usable, reason = recipe.supports(ctx)
+    if not usable:
+        report.failure = Failure.blocked(f"{recipe.id} 不可用：{reason}", "换一个配方，或按提示处理后重试")
+        _cleanup(handle, txn, report)
+        primitives.close_handle(handle)
+        return
+    try:
+        _execute(recipe, ctx, report)
+        if report.failure is None:
+            _verify(ctx, report, settle, resume=launched.resume)
+    finally:
+        _cleanup(handle, txn, report)
+        primitives.close_handle(handle)

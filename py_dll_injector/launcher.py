@@ -59,6 +59,8 @@ class Launched:
     suspended: bool = False
     mitigations: tuple[str, ...] = ()
     command_line: str = ""
+    #: 主线程 ID（R6 的 Early Bird 要往它投 APC；关闭句柄后仍可用）
+    tid: int = 0
 
     def resume(self) -> bool:
         if not self.suspended or not self.thread:
@@ -181,6 +183,7 @@ def launch(
     if not result.ok:
         raise PrimitiveError("CreateProcessW", result.error, f"启动 {exe} 失败")
 
+    tid_result = api.GetThreadId.call(information.hThread)
     launched = Launched(
         pid=int(information.dwProcessId),
         process=int(information.hProcess),
@@ -188,6 +191,7 @@ def launch(
         suspended=suspended,
         mitigations=tuple(mitigations),
         command_line=command_line,
+        tid=int(tid_result.value) if tid_result.ok else 0,
     )
     if not suspended:
         # 等加载器就绪，避免调用方立刻注入时撞上「模块列表为空」的窗口

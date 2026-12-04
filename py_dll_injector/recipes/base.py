@@ -38,6 +38,10 @@ class RecipeContext:
     logger: Logger
     timeout: float
     report: InjectionReport
+    #: 由本工具启动时才有（R6 / R7 用它拿主线程与恢复能力）
+    launch: object | None = None
+    #: 挂起创建的进程里 kernel32 还没映射，只能用扫描到的 ntdll!LdrLoadDll
+    ldr_load_dll: int = 0
 
     @property
     def bits(self) -> int:
@@ -60,6 +64,8 @@ class Recipe:
     transfer: str = ""
     timing: str = "运行中"
     traces: str = ""
+    #: 只能由本工具启动目标时使用（R6 / R7）
+    launch_only: bool = False
 
     def supports(self, ctx: RecipeContext) -> tuple[bool, str]:
         """返回（是否可用, 原因）。不可用的原因会显示在预检里。"""

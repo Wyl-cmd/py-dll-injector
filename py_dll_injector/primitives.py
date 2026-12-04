@@ -10,12 +10,13 @@ import ctypes
 import time
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
+from typing import Any
 
 import psutil
 
 from . import pe, target
 from .target import TargetProfile
-from .winapi import api
+from .winapi import THREADENTRY32, api
 
 SIZE_T = ctypes.c_size_t
 
@@ -312,3 +313,209 @@ def _process_alive(pid: int) -> bool:
         return psutil.Process(pid).is_running()
     except psutil.Error:
         return False
+
+
+# ---------------------------------------------------------------- 线程操作（阶段 3）
+
+TH32CS_SNAPTHREAD = 0x00000004
+THREAD_ALL_ACCESS = 0x1FFFFF
+THREAD_SUSPEND_RESUME = 0x0002
+THREAD_GET_CONTEXT = 0x0008
+THREAD_SET_CONTEXT = 0x0010
+THREAD_QUERY_INFORMATION = 0x0040
+THREAD_QUERY_LIMITED = 0x0800
+
+
+class _ContextBuffer64(ctypes.Structure):
+    _fields_ = [("raw", ctypes.c_uint64 * (1232 // 8))]
+
+
+class _ContextBuffer32(ctypes.Structure):
+    _fields_ = [("raw", ctypes.c_uint32 * (716 // 4))]
+
+#: CONTEXT 的 CONTROL 部分（x86 与 x64 数值相同：体系标识 | 1）
+CONTEXT_CONTROL = 0x00100001
+#: CONTEXT 结构大小：x64 是 1232，x86 / WOW64 是 716
+CONTEXT_BYTES = {64: 1232, 32: 716}
+#: 指令指针在 CONTEXT 里的偏移：x64 是 Rip（0xF8），x86 是 Eip（0xB8）
+IP_OFFSET = {64: 0xF8, 32: 0xB8}
+#: ContextFlags 的偏移：x64 在 0x30（前面是 P1Home..P6Home），x86 在 0x00
+CONTEXT_FLAGS_OFFSET = {64: 0x30, 32: 0x00}
+
+
+def threads_of(pid: int) -> list[int]:
+    """目标进程的线程 ID 列表。挂起创建的进程也能枚举到线程。"""
+    snapshot = api.CreateToolhelp32Snapshot.call(TH32CS_SNAPTHREAD, 0)
+    if not snapshot.ok:
+        raise PrimitiveError("CreateToolhelp32Snapshot", snapshot.error, "枚举线程失败")
+    handle = int(snapshot.value)
+    entry = THREADENTRY32()
+    entry.dwSize = ctypes.sizeof(THREADENTRY32)
+    tids: list[int] = []
+    try:
+        if api.Thread32First.call(handle, ctypes.byref(entry)).ok:
+            while True:
+                if int(entry.th32OwnerProcessID) == pid:
+                    tids.append(int(entry.th32ThreadID))
+                if not api.Thread32Next.call(handle, ctypes.byref(entry)).ok:
+                    break
+    finally:
+        api.CloseHandle.call(handle)
+    return tids
+
+
+def open_thread(tid: int, access: int = THREAD_ALL_ACCESS) -> int:
+    result = api.OpenThread.call(access, False, tid)
+    if not result.ok:
+        raise PrimitiveError("OpenThread", result.error, f"打开线程 {tid} 失败")
+    return int(result.value)
+
+
+class ThreadContext:
+    """一个线程的 CONTEXT 缓冲区。
+
+    **必须把结构体的地址传进去（``byref``），不能传一个等值的 c_void_p**：实测后者
+    GetThreadContext 会返回成功，却一个字段都不写（读回来全是 0）。这里用 ctypes 的
+    数组结构体持有缓冲区，传 ``byref(self.buffer)``。
+    跨位数（64 位工具操作 32 位目标的线程）必须用 Wow64 系列接口。
+    """
+
+    def __init__(self, bits: int, cross_bits: bool = False) -> None:
+        if bits not in CONTEXT_BYTES:
+            raise PrimitiveError("ThreadContext", 0, f"不支持的位数: {bits}")
+        self.bits = bits
+        self.cross = cross_bits
+        if bits == 64:
+            self.buffer = _ContextBuffer64()
+        else:
+            self.buffer = _ContextBuffer32()
+        self.address = ctypes.addressof(self.buffer)
+
+    def _pointer(self) -> Any:
+        return ctypes.byref(self.buffer)
+
+    def read(self, handle: int) -> ThreadContext:
+        ctypes.memset(self.address, 0, CONTEXT_BYTES[self.bits])
+        ctypes.c_uint32.from_address(self.address + CONTEXT_FLAGS_OFFSET[self.bits]).value = CONTEXT_CONTROL
+        call = api.Wow64GetThreadContext if self.cross else api.GetThreadContext
+        result = call.call(handle, self._pointer())
+        if not result.ok:
+            raise PrimitiveError(
+                "Wow64GetThreadContext" if self.cross else "GetThreadContext",
+                result.error,
+                "读取线程上下文失败（目标可能刚退出或线程正被挂起？）",
+            )
+        return self
+
+    def write(self, handle: int) -> None:
+        call = api.Wow64SetThreadContext if self.cross else api.SetThreadContext
+        result = call.call(handle, self._pointer())
+        if not result.ok:
+            raise PrimitiveError(
+                "Wow64SetThreadContext" if self.cross else "SetThreadContext",
+                result.error,
+                "写回线程上下文失败",
+            )
+
+    @property
+    def ip(self) -> int:
+        holder = ctypes.c_uint64 if self.bits == 64 else ctypes.c_uint32
+        return int(holder.from_address(self.address + IP_OFFSET[self.bits]).value)
+
+    @ip.setter
+    def ip(self, value: int) -> None:
+        holder = ctypes.c_uint64 if self.bits == 64 else ctypes.c_uint32
+        holder.from_address(self.address + IP_OFFSET[self.bits]).value = value
+
+
+def suspend_thread(handle: int, cross_bits: bool = False) -> None:
+    result = (api.Wow64SuspendThread if cross_bits else api.SuspendThread).call(handle)
+    if not result.ok or int(result.value) == 0xFFFFFFFF:
+        raise PrimitiveError("SuspendThread", result.error, "挂起线程失败")
+
+
+def resume_thread(handle: int) -> None:
+    result = api.ResumeThread.call(handle)
+    if not result.ok or int(result.value) == 0xFFFFFFFF:
+        raise PrimitiveError("ResumeThread", result.error, "恢复线程失败")
+
+
+def allocate_low(handle: int, size: int, purpose: str = "") -> int:
+    """在目标地址空间的低区（32 位可寻址范围）申请内存。
+
+    64 位工具往 32 位目标里写桩代码时必须用它：32 位代码执行不了 4GB 以上的地址。
+    """
+    for base in (0x10000000, 0x20000000, 0x30000000, 0x40000000, 0x50000000, 0x60000000):
+        result = api.VirtualAllocEx.call(handle, base, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        if result.ok:
+            return int(result.value)
+    raise PrimitiveError("VirtualAllocEx", 0, f"在目标低地址空间申请 {size} 字节失败（{purpose}）")
+
+
+def nt_create_thread(handle: int, start: int, parameter: int | None) -> RemoteThread:
+    """R2：用 NtCreateThreadEx 建线程。"""
+    thread_handle = wt.HANDLE(0)
+    result = api.NtCreateThreadEx.call(
+        ctypes.byref(thread_handle), THREAD_ALL_ACCESS, None, handle, start, parameter, 0, 0, 0, 0, None
+    )
+    if not result.ok:
+        dos = int(api.RtlNtStatusToDosError.call(int(result.value)).value or 0)
+        raise PrimitiveError("NtCreateThreadEx", dos, f"NTSTATUS 0x{int(result.value) & 0xFFFFFFFF:08X}")
+    tid_result = api.GetThreadId.call(thread_handle)
+    tid = int(tid_result.value) if tid_result.ok else 0
+    return RemoteThread(tid=tid, handle=int(thread_handle.value))
+
+
+def rtl_create_user_thread(handle: int, start: int, parameter: int | None) -> RemoteThread:
+    """R3：用 RtlCreateUserThread 建线程。"""
+    thread_handle = wt.HANDLE(0)
+    client_id = (ctypes.c_void_p * 2)()
+    result = api.RtlCreateUserThread.call(
+        handle, None, False, 0, None, None, start, parameter,
+        ctypes.byref(thread_handle), ctypes.byref(client_id),
+    )
+    if not result.ok:
+        dos = int(api.RtlNtStatusToDosError.call(int(result.value)).value or 0)
+        raise PrimitiveError("RtlCreateUserThread", dos, f"NTSTATUS 0x{int(result.value) & 0xFFFFFFFF:08X}")
+    tid = int(client_id[0] or 0)
+    if not tid:
+        tid_result = api.GetThreadId.call(thread_handle)
+        tid = int(tid_result.value) if tid_result.ok else 0
+    return RemoteThread(tid=tid, handle=int(thread_handle.value))
+
+
+def run_thread(thread: RemoteThread, timeout: float) -> RemoteThread:
+    """等待一个已经建好的线程；用法与 run_remote_thread 相同，但不负责建线程。"""
+    try:
+        return wait_thread(thread, timeout)
+    finally:
+        close_handle(thread.handle)
+
+
+def queue_apc(tid: int, function: int, data: int) -> None:
+    """给一个线程投递 APC。``data`` 指向的内存必须在 APC 执行前保持有效。"""
+    handle = open_thread(tid, THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED)
+    try:
+        result = api.QueueUserAPC.call(function, handle, data)
+        if not result.ok or int(result.value) == 0:
+            raise PrimitiveError("QueueUserAPC", result.error, f"给线程 {tid} 投递 APC 失败")
+    finally:
+        close_handle(handle)
+
+
+def wait_module(profile: TargetProfile, dll_path: str, timeout: float) -> target.Module | None:
+    """反复枚举模块，直到要注入的 DLL 出现或超时。"""
+    deadline = time.monotonic() + max(timeout, 0.5)
+    while True:
+        try:
+            modules = target.modules_of(profile.pid)
+        except target.TargetError:  # 目标可能刚启动 / 刚退出
+            modules = []
+        if modules:
+            profile.modules = modules
+            module = target.find_module(modules, dll_path)
+            if module is not None:
+                return module
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)

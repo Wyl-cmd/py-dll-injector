@@ -17,6 +17,7 @@ import psutil
 
 from .winapi import (
     INTEGRITY_LEVELS,
+    MEMORY_BASIC_INFORMATION,
     MODULEENTRY32W,
     SYSTEM_INFO,
     TOKEN_ELEVATION,
@@ -631,3 +632,213 @@ def find_by_name(name: str) -> list[int]:
         except (psutil.Error, OSError, TypeError):
             continue
     return pids
+
+
+# ---------------------------------------------------------------- PEB 级模块枚举（阶段 3）
+
+PROCESS_BASIC_INFORMATION = 0
+PROCESS_WOW64_INFORMATION = 26
+
+#: PEB 里 Ldr 的偏移；LDR 里 InLoadOrderModuleList 的偏移
+_PEB_LDR_OFFSET = {64: 0x18, 32: 0x0C}
+_LDR_LIST_OFFSET = {64: 0x10, 32: 0x0C}
+#: LDR_DATA_TABLE_ENTRY 各字段的偏移
+_ENTRY_OFFSETS = {
+    64: {"base": 0x30, "size": 0x40, "full_length": 0x48, "full_buffer": 0x50,
+         "name_length": 0x58, "name_buffer": 0x60},
+    32: {"base": 0x18, "size": 0x20, "full_length": 0x24, "full_buffer": 0x28,
+         "name_length": 0x2C, "name_buffer": 0x30},
+}
+
+
+class _ProcessBasicInformation(ctypes.Structure):
+    _fields_ = [
+        ("ExitStatus", ctypes.c_long),
+        ("PebBaseAddress", ctypes.c_void_p),
+        ("AffinityMask", ctypes.c_size_t),
+        ("BasePriority", ctypes.c_long),
+        ("UniqueProcessId", ctypes.c_size_t),
+        ("InheritedFromUniqueProcessId", ctypes.c_size_t),
+    ]
+
+
+def _read_memory(handle: int, address: int, size: int) -> bytes:
+    buffer = ctypes.create_string_buffer(size)
+    read_count = ctypes.c_size_t(0)
+    result = api.ReadProcessMemory.call(handle, address, buffer, size, ctypes.byref(read_count))
+    if not result.ok:
+        raise TargetError(f"读取目标内存 0x{address:X} 失败：错误码 {result.error}")
+    return buffer.raw[: int(read_count.value)]
+
+
+def _read_pointer(handle: int, address: int, bits: int) -> int:
+    return int.from_bytes(_read_memory(handle, address, bits // 8), "little")
+
+
+def _read_unicode(handle: int, length_address: int, buffer_address: int, bits: int) -> str:
+    length = int.from_bytes(_read_memory(handle, length_address, 2), "little")
+    if not length:
+        return ""
+    pointer = _read_pointer(handle, buffer_address, bits)
+    if not pointer:
+        return ""
+    raw = _read_memory(handle, pointer, length)
+    return raw.decode("utf-16-le", "replace").rstrip("\x00")
+
+
+def _peb_address(handle: int, pid: int, bits: int) -> int:
+    if host_bits() == 64 and bits == 32:
+        # WOW64 目标：ProcessBasicInformation 给的是 64 位 PEB，这里要的是 32 位 PEB
+        value = ctypes.c_size_t(0)
+        status = api.NtQueryInformationProcess.call(
+            handle, PROCESS_WOW64_INFORMATION, ctypes.byref(value), ctypes.sizeof(value), None
+        )
+        if not status.ok:
+            raise TargetError(f"取 WOW64 PEB 地址失败：NTSTATUS 0x{int(status.value) & 0xFFFFFFFF:08X}")
+        if not value.value:
+            raise TargetError(f"进程 {pid} 不是 WOW64 进程，取不到 32 位 PEB")
+        return int(value.value)
+    info = _ProcessBasicInformation()
+    status = api.NtQueryInformationProcess.call(
+        handle, PROCESS_BASIC_INFORMATION, ctypes.byref(info), ctypes.sizeof(info), None
+    )
+    if not status.ok:
+        raise TargetError(f"取 PEB 地址失败：NTSTATUS 0x{int(status.value) & 0xFFFFFFFF:08X}")
+    if not info.PebBaseAddress:
+        raise TargetError(f"进程 {pid} 没有可读的 PEB（可能刚退出）")
+    return int(info.PebBaseAddress)
+
+
+def peb_modules(pid: int, bits: int, handle: int | None = None) -> list[Module]:
+    """直接从 PEB 的加载器链读模块列表。
+
+    挂起创建的进程用 Toolhelp 枚举不到模块（错误 299），但 PEB 里的链已经建好一部分，
+    足以拿到 ``kernel32`` 的基址。32 位目标从 64 位工具读时走 32 位 PEB。
+    """
+    own = handle is None
+    if own:
+        opened = api.OpenProcess.call(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+        if not opened.ok:
+            raise TargetError(f"无法打开进程 {pid} 读 PEB：错误码 {opened.error}")
+        handle = int(opened.value)
+    try:
+        peb = _peb_address(handle, pid, bits)
+        ldr = _read_pointer(handle, peb + _PEB_LDR_OFFSET[bits], bits)
+        if not ldr:
+            raise TargetError("PEB 里的加载器指针为空")
+        head = ldr + _LDR_LIST_OFFSET[bits]
+        offsets = _ENTRY_OFFSETS[bits]
+        modules: list[Module] = []
+        entry = _read_pointer(handle, head, bits)
+        for _ in range(2048):
+            if not entry or entry == head:
+                break
+            base = _read_pointer(handle, entry + offsets["base"], bits)
+            size = int.from_bytes(_read_memory(handle, entry + offsets["size"], 4), "little")
+            path = _read_unicode(handle, entry + offsets["full_length"], entry + offsets["full_buffer"], bits)
+            name = _read_unicode(handle, entry + offsets["name_length"], entry + offsets["name_buffer"], bits)
+            if base:
+                modules.append(
+                    Module(name=name or os.path.basename(path), path=path or name, base=base, size=size)
+                )
+            entry = _read_pointer(handle, entry, bits)
+        return modules
+    finally:
+        if own:
+            api.CloseHandle.call(handle)
+
+
+# ---------------------------------------------------------------- 扫描内存里的导出（阶段 3）
+
+MEM_COMMIT = 0x1000
+MEM_IMAGE = 0x1000000
+PAGE_NOACCESS = 0x01
+PAGE_GUARD = 0x100
+
+
+def _readable(protect: int) -> bool:
+    return not (protect & (PAGE_NOACCESS | PAGE_GUARD))
+
+
+def _read_name(handle: int, address: int) -> bytes:
+    """按 32 字节一块读，遇到 NUL 为止。导出名都很短。"""
+    collected = b""
+    for _ in range(4):
+        chunk = _read_memory(handle, address + len(collected), 32)
+        if b"\x00" in chunk:
+            return collected + chunk.split(b"\x00", 1)[0]
+        collected += chunk
+    return collected
+
+
+def _image_export_rva(handle: int, base: int, bits: int, function: str) -> int | None:
+    """在一个已映射的映像里找导出函数的 RVA；不是 PE 或没有这个导出时返回 None。"""
+    try:
+        if _read_memory(handle, base, 2) != b"MZ":
+            return None
+        e_lfanew = int.from_bytes(_read_memory(handle, base + 0x3C, 4), "little")
+        if _read_memory(handle, base + e_lfanew, 4) != b"PE\x00\x00":
+            return None
+        optional = base + e_lfanew + 24
+        magic = int.from_bytes(_read_memory(handle, optional, 2), "little")
+        if magic != (0x20B if bits == 64 else 0x10B):
+            return None
+        data_dir = optional + (112 if bits == 64 else 96)
+        export_rva = int.from_bytes(_read_memory(handle, data_dir, 4), "little")
+        export_size = int.from_bytes(_read_memory(handle, data_dir + 4, 4), "little")
+        if not export_rva or not export_size:
+            return None
+        directory = base + export_rva
+        count_names = int.from_bytes(_read_memory(handle, directory + 0x18, 4), "little")
+        if count_names > 4096:
+            return None
+        names = int.from_bytes(_read_memory(handle, directory + 0x20, 4), "little")
+        ordinals = int.from_bytes(_read_memory(handle, directory + 0x24, 4), "little")
+        functions = int.from_bytes(_read_memory(handle, directory + 0x1C, 4), "little")
+        names_table = _read_memory(handle, base + names, 4 * count_names)
+        wanted = function.lower().encode("ascii")
+        for index in range(count_names):
+            name_rva = int.from_bytes(names_table[index * 4: index * 4 + 4], "little")
+            if not name_rva:
+                continue
+            if _read_name(handle, base + name_rva).lower() == wanted:
+                ordinal = int.from_bytes(_read_memory(handle, base + ordinals + index * 2, 2), "little")
+                return int.from_bytes(_read_memory(handle, base + functions + ordinal * 4, 4), "little")
+        return None
+    except TargetError:
+        return None
+
+
+def find_export_by_scan(pid: int, function: str, bits: int, limit: int | None = None) -> tuple[int, int] | None:
+    """扫描目标已映射的映像，找到导出 ``function`` 的模块基址与 RVA。
+
+    挂起创建的进程里 PEB 的加载器链是空的、Toolhelp 也枚举不到模块，但 ntdll 已经映射。
+    这是 R6 / R7 拿到 ``LdrLoadDll`` 地址的唯一途径。
+    """
+    if limit is None:
+        # 64 位进程的 ntdll 在 0x7FF... 一带的高地址；32 位目标最多 4GB
+        limit = 0x7FFFFFFFFFFF if bits == 64 else 0xFFFFFFFF
+    opened = api.OpenProcess.call(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+    if not opened.ok:
+        raise TargetError(f"无法打开进程 {pid} 扫描映像：错误码 {opened.error}")
+    handle = int(opened.value)
+    info = MEMORY_BASIC_INFORMATION()
+    size = ctypes.sizeof(MEMORY_BASIC_INFORMATION)
+    address = 0
+    try:
+        while address < limit:
+            result = api.VirtualQueryEx.call(handle, address, ctypes.byref(info), size)
+            if not result.ok or not result.value:
+                break
+            base = int(info.BaseAddress or 0)
+            region = int(info.RegionSize or 0)
+            if region <= 0:
+                break
+            if info.State == MEM_COMMIT and info.Type == MEM_IMAGE and _readable(int(info.Protect)):
+                rva = _image_export_rva(handle, base, bits, function)
+                if rva is not None:
+                    return (base, rva)
+            address = base + region
+        return None
+    finally:
+        api.CloseHandle.call(handle)

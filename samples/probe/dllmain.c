@@ -7,6 +7,12 @@
 
 #include "../sdk/pyinjector_sdk.h"
 
+/* R8：钩子的回调。系统在目标线程里调用它；必须把消息继续传下去。 */
+LRESULT CALLBACK PyInjector_HookProc(int code, WPARAM wparam, LPARAM lparam)
+{
+    return CallNextHookEx(NULL, code, wparam, lparam);
+}
+
 BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 {
     (void)reserved;

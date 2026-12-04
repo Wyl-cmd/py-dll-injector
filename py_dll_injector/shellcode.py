@@ -85,3 +85,111 @@ def call_export_stub(bits: int, function: int, thunk: int) -> bytes:
     if bits == 32:
         return b"\xB8" + struct.pack("<I", function) + b"\xFF\xE0"        # mov eax, f ; jmp eax
     raise ShellcodeError(f"不支持的位数: {bits}")
+
+
+def ldr_load_stub(bits: int, ldr_load_dll: int, unicode_string: int, handle_out: int) -> bytes:
+    """调用 ``ntdll!LdrLoadDll`` 的桩（R6 / R7）。
+
+    挂起创建的进程里 kernel32 还没映射进来，只能用 ntdll 自己的加载器入口。
+    参数：``LdrLoadDll(NULL, 0, &UNICODE_STRING, &HANDLE)``；返回值是 NTSTATUS（0 为成功）。
+    """
+    if bits == 64:
+        code = bytearray()
+        code += b"\x48\x83\xEC\x28"                                   # sub rsp, 0x28
+        code += b"\x31\xC9"                                           # xor ecx, ecx（PathToFile = NULL）
+        code += b"\x31\xD2"                                           # xor edx, edx（Flags = 0）
+        code += b"\x49\xB8" + struct.pack("<Q", unicode_string)       # mov r8, &UNICODE_STRING
+        code += b"\x49\xB9" + struct.pack("<Q", handle_out)           # mov r9, &HANDLE
+        code += b"\x48\xB8" + struct.pack("<Q", ldr_load_dll)         # mov rax, LdrLoadDll
+        code += b"\xFF\xD0"                                           # call rax
+        code += b"\x48\x83\xC4\x28"                                   # add rsp, 0x28
+        code += b"\xC3"                                               # ret
+        return bytes(code)
+    if bits == 32:
+        code = bytearray()
+        code += b"\x68" + struct.pack("<I", handle_out)               # push &HANDLE
+        code += b"\x68" + struct.pack("<I", unicode_string)           # push &UNICODE_STRING
+        code += b"\x6A\x00"                                           # push 0（Flags）
+        code += b"\x6A\x00"                                           # push 0（PathToFile）
+        code += b"\xB8" + struct.pack("<I", ldr_load_dll)             # mov eax, LdrLoadDll
+        code += b"\xFF\xD0"                                           # call eax（stdcall）
+        code += b"\xC3"                                               # ret
+        return bytes(code)
+    raise ShellcodeError(f"不支持的位数: {bits}")
+
+
+def hijack_stub(bits: int, load_library_w: int, path_address: int, return_ip: int) -> bytes:
+    """线程劫持用的桩（R4）：调用 ``LoadLibraryW`` 后回到被劫持线程原来的位置。
+
+    只动 rax / rcx（x86 上还有 eax / ecx），并原样恢复；跳回时用 r11（易失寄存器）。
+    """
+    if bits == 64:
+        code = bytearray()
+        code += b"\x50"                                               # push rax
+        code += b"\x51"                                               # push rcx
+        code += b"\x48\x83\xEC\x28"                                   # sub rsp, 0x28
+        code += b"\x48\xB9" + struct.pack("<Q", path_address)         # mov rcx, path
+        code += b"\x48\xB8" + struct.pack("<Q", load_library_w)       # mov rax, LoadLibraryW
+        code += b"\xFF\xD0"                                           # call rax
+        code += b"\x48\x83\xC4\x28"                                   # add rsp, 0x28
+        code += b"\x59"                                               # pop rcx
+        code += b"\x58"                                               # pop rax
+        code += b"\x49\xBB" + struct.pack("<Q", return_ip)            # mov r11, 原 RIP
+        code += b"\x41\xFF\xE3"                                       # jmp r11
+        return bytes(code)
+    if bits == 32:
+        code = bytearray()
+        code += b"\x50"                                               # push eax
+        code += b"\x51"                                               # push ecx
+        code += b"\x68" + struct.pack("<I", path_address)             # push path
+        code += b"\xB8" + struct.pack("<I", load_library_w)           # mov eax, LoadLibraryW
+        code += b"\xFF\xD0"                                           # call eax（stdcall）
+        code += b"\x59"                                               # pop ecx
+        code += b"\x58"                                               # pop eax
+        code += b"\x68" + struct.pack("<I", return_ip)                # push 原 EIP
+        code += b"\xC3"                                               # ret
+        return bytes(code)
+    raise ShellcodeError(f"不支持的位数: {bits}")
+
+
+def loader_stub(bits: int, load_library_ex_w: int, get_last_error: int, flags: int = 0x00000008) -> bytes:
+    """R9 的加载桩：用 ``LoadLibraryExW(path, NULL, flags)`` 加载，默认是 ALTERED_SEARCH_PATH。
+
+    成功返回 :data:`DIAG_OK`，失败返回目标线程里的 ``GetLastError``。
+    桩本身在私有内存里执行，模块表上的痕迹与 R1 不同（线程起始地址不在 kernel32）。
+    """
+    if bits == 64:
+        code = bytearray()
+        code += b"\x48\x83\xEC\x28"                                   # sub rsp, 0x28
+        code += b"\x48\x89\xCF"                                       # mov rdi, rcx（path）
+        code += b"\x48\xB8" + struct.pack("<Q", load_library_ex_w)    # mov rax, LoadLibraryExW
+        code += b"\x48\x89\xF9"                                       # mov rcx, rdi
+        code += b"\x31\xD2"                                           # xor edx, edx（hFile = NULL）
+        code += b"\x41\xB8" + struct.pack("<I", flags)                # mov r8d, flags
+        code += b"\xFF\xD0"                                           # call rax
+        code += b"\x48\x85\xC0"                                       # test rax, rax
+        code += b"\x74\x07"                                           # jz 失败分支（+7）
+        code += b"\xB8" + struct.pack("<I", DIAG_OK)                  # mov eax, DIAG_OK
+        code += b"\xEB\x0C"                                           # jmp 收尾（+12）
+        code += b"\x48\xB8" + struct.pack("<Q", get_last_error)       # mov rax, GetLastError
+        code += b"\xFF\xD0"                                           # call rax
+        code += b"\x48\x83\xC4\x28"                                   # add rsp, 0x28
+        code += b"\xC3"                                               # ret
+        return bytes(code)
+    if bits == 32:
+        code = bytearray()
+        code += b"\x8B\x44\x24\x04"                                   # mov eax, [esp+4]（path）
+        code += b"\x68" + struct.pack("<I", flags)                    # push flags（stdcall 从右往左）
+        code += b"\x6A\x00"                                           # push 0（hFile）
+        code += b"\x50"                                               # push path
+        code += b"\xB8" + struct.pack("<I", load_library_ex_w)        # mov eax, LoadLibraryExW
+        code += b"\xFF\xD0"                                           # call eax（stdcall）
+        code += b"\x85\xC0"                                           # test eax, eax
+        code += b"\x74\x07"                                           # jz 失败分支（+7）
+        code += b"\xB8" + struct.pack("<I", DIAG_OK)                  # mov eax, DIAG_OK
+        code += b"\xEB\x07"                                           # jmp 到 ret（+7）
+        code += b"\xB8" + struct.pack("<I", get_last_error)           # mov eax, GetLastError
+        code += b"\xFF\xD0"                                           # call eax
+        code += b"\xC3"                                               # ret
+        return bytes(code)
+    raise ShellcodeError(f"不支持的位数: {bits}")

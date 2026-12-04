@@ -30,6 +30,35 @@ class MODULEENTRY32W(ctypes.Structure):
         return ctypes.cast(self.modBaseAddr, ctypes.c_void_p).value or 0
 
 
+class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+    """VirtualQueryEx 的返回结构（Win10 起含 PartitionId）。"""
+
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", wt.DWORD),
+        ("PartitionId", wt.WORD),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", wt.DWORD),
+        ("Protect", wt.DWORD),
+        ("Type", wt.DWORD),
+    ]
+
+
+class THREADENTRY32(ctypes.Structure):
+    """Toolhelp 的线程项。``dwSize`` 必须按本结构的大小填写。"""
+
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ThreadID", wt.DWORD),
+        ("th32OwnerProcessID", wt.DWORD),
+        ("tpBasePri", wt.LONG),
+        ("tpDeltaPri", wt.LONG),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
 class SYSTEM_INFO(ctypes.Structure):
     _fields_ = [
         ("wProcessorArchitecture", wt.WORD),

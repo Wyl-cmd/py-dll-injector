@@ -6,6 +6,7 @@
  *   PyInjector_OnInject 注入器在 L1 之后新建线程调用（重活放这里，不要放 DllMain）
  *   PyInjector_OnEject  卸载前调用
  *   PyInjector_Log      写一行日志到注入器的日志通道
+ *   PyInjector_HookProc R8 用：跨进程钩子的回调（必须是导出，系统会在目标里调用它）
  */
 #ifndef PYINJECTOR_SDK_H
 #define PYINJECTOR_SDK_H
@@ -23,6 +24,7 @@ __declspec(dllexport) uint32_t PyInjector_Ping(uint32_t challenge);
 __declspec(dllexport) void PyInjector_OnInject(void);
 __declspec(dllexport) void PyInjector_OnEject(void);
 __declspec(dllexport) int PyInjector_Log(const char *message);
+__declspec(dllexport) LRESULT CALLBACK PyInjector_HookProc(int code, WPARAM wparam, LPARAM lparam);
 
 #ifdef __cplusplus
 }

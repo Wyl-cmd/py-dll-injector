@@ -305,42 +305,33 @@ def _cmd_launch(args: argparse.Namespace) -> int:
     for item in args.mitigation:
         mitigations.extend(part for part in item.replace(",", " ").split() if part)
     try:
-        launched = launcher.launch(
-            args.exe, args.args, suspended=args.suspended, mitigations=mitigations
+        report, launched = pipeline.launch_and_inject(
+            args.exe,
+            args.args,
+            args.dll,
+            method=args.method,
+            mitigations=mitigations,
+            timeout=args.timeout,
+            settle=args.settle,
+            suspended=args.suspended,
         )
     except (launcher.LaunchError, PrimitiveError) as exc:
         raise UsageError(f"启动失败：{exc}") from exc
+    if args.dll:
+        history.record(report)
 
     info = {
         "pid": launched.pid,
         "command_line": launched.command_line,
         "mitigations": list(launched.mitigations),
-        "suspended": launched.suspended,
+        "suspended": False,
+        "resumed": not launched.suspended,
     }
-    try:
-        report = None
-        if args.dll:
-            # 挂起创建 + 注入 = 阶段 3 的 R7「启动并注入」；这里先按 R1 注入再恢复
-            report = pipeline.inject(
-                InjectionRequest(
-                    pid=launched.pid,
-                    dll_path=args.dll,
-                    method=args.method,
-                    timeout=args.timeout,
-                    settle=args.settle,
-                    # 挂起创建时，模块核对需要先恢复进程
-                    resume=launched.resume if launched.suspended else None,
-                )
-            )
-            history.record(report)
-        if launched.suspended:
-            info["resumed"] = launched.resume()
-    finally:
-        launched.close()  # 关句柄不会结束进程
+    launched.close()  # 关句柄不会结束进程
 
     if args.json:
         payload = dict(info)
-        if report is not None:
+        if args.dll:
             payload["injection"] = report.to_dict()
         _emit(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
@@ -348,7 +339,7 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         _emit(f"已启动：pid {launched.pid}")
         _emit(f"  命令行: {launched.command_line}")
         _emit(f"  策略  : {'、'.join(titles) if titles else '无'}")
-        if report is not None:
+        if args.dll:
             _emit(report.render())
     if report is None:
         return EXIT_OK
