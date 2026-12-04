@@ -1,0 +1,441 @@
+"""注入流水线：预检 -> 执行 -> 分级验证 -> 诊断 -> 清理。
+
+这里把「结果可信」落到实处：配方执行成功不等于注入成功，必须验证到落位（L1），
+有条件时再验证握手（L2）与稳定观察（L3）。
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass
+
+from . import diagnose, guard, pe, primitives, recipes, signature, target
+from .log import Logger
+from .pe import DllInfo, PeError
+from .primitives import PrimitiveError, Transaction
+from .recipes.base import InjectionFailure, Recipe, RecipeContext
+from .report import (
+    FAILED,
+    PASSED,
+    SKIPPED,
+    Failure,
+    InjectionReport,
+    Level,
+    PreCheckReport,
+    RecipeOption,
+    Step,
+)
+from .target import Module, TargetError, TargetProfile, host_bits
+
+#: 模块列表可能稍晚才更新，落位核对重试几次
+MODULE_POLL_ATTEMPTS = 10
+MODULE_POLL_INTERVAL = 0.05
+
+PING_CHALLENGE = 0x1234ABCD
+PING_MAGIC = 0x50594A49  # "PYJI"
+
+#: 这些前缀是 API 集名字，不是磁盘文件，检查依赖时跳过
+API_SET_PREFIXES = ("api-ms-win-", "ext-ms-")
+
+
+@dataclass
+class InjectionRequest:
+    """一次注入的全部参数。"""
+
+    pid: int
+    dll_path: str
+    method: str = "auto"
+    timeout: float = 10.0
+    settle: float = 3.0
+    confirm_name: str = ""
+    logger: Logger | None = None
+
+
+def precheck(pid: int, dll_path: str) -> PreCheckReport:
+    """只读预检：能不能注入、有哪些配方可用、有什么风险。不写目标内存。"""
+    return _inspect(pid, dll_path)[0]
+
+
+def _inspect(pid: int, dll_path: str) -> tuple[PreCheckReport, TargetProfile | None, DllInfo | None]:
+    report = PreCheckReport()
+    dll_path = os.path.abspath(dll_path)
+
+    try:
+        profile = target.profile(pid)
+    except TargetError as exc:
+        report.block(f"目标不可用：{exc}")
+        return (report, None, None)
+    report.target = profile.to_dict()
+
+    verdict = guard.check_profile(profile)
+    if verdict.denied:
+        report.block(f"护栏拒绝：{verdict.reason}")
+    elif verdict.needs_confirmation:
+        report.warn(f"护栏提示：{verdict.reason}（需要输入进程名确认）")
+
+    if not profile.image_path:
+        report.warn("读不到目标的映像路径，依赖与位数判断可能不准")
+    if profile.bits == 0:
+        report.block("无法判断目标位数")
+    elif host_bits() == 32 and profile.bits == 64:
+        report.block("本工具是 32 位构建，无法注入 64 位目标（请改用 x64 构建）")
+
+    info: DllInfo | None = None
+    try:
+        info = pe.analyze(dll_path)
+    except PeError as exc:
+        report.block(f"DLL 不可用：{exc}")
+
+    if info is not None:
+        report.dll = info.to_dict()
+        _check_dll(info, profile, report, dll_path)
+
+    report.recipes = _recipe_options(profile, info, dll_path)
+    if not any(option.usable for option in report.recipes) and report.can_proceed:
+        reason = report.recipes[0].reason if report.recipes else "没有任何配方"
+        report.block(f"没有可用配方：{reason}")
+    return (report, profile, info)
+
+
+def _check_dll(info: DllInfo, profile: TargetProfile, report: PreCheckReport, dll_path: str) -> None:
+    if not info.is_dll:
+        report.block("选中的文件不是 DLL（映像标志里没有 IMAGE_FILE_DLL）")
+    if info.is_managed:
+        report.block("这是 .NET 托管程序集：需要 CLR 宿主机制，不是注入问题，本工具不支持")
+    if info.bits and profile.bits and info.bits != profile.bits:
+        report.block(f"位数不符：DLL 是 {info.bits} 位（{info.arch}），目标是 {profile.bits} 位")
+
+    result = signature.verify(info.path)
+    info.has_signature = result.has_signature
+    info.truthful_signature = result.trusted
+    report.dll = info.to_dict()
+    if profile.policies.get("signature"):
+        if result.trusted:
+            report.warn(f"目标要求微软签名镜像；该 DLL 的签名状态：{result.message}")
+        else:
+            report.block(
+                f"目标开启了「仅允许微软签名镜像」，而该 DLL 的签名状态是「{result.message}」；"
+                "按项目方案 1.2 不规避该策略"
+            )
+    elif not result.trusted:
+        report.warn(f"DLL 签名状态：{result.message}（不影响一般目标）")
+
+    loaded = module_by_path(profile, dll_path)
+    if loaded is not None:
+        report.warn(
+            f"该 DLL 已在目标中加载（基址 0x{loaded.base:X}）：再注入只会增加引用计数，"
+            "DllMain 不会执行；可先卸载再重注"
+        )
+    missing = missing_dependencies(info, profile)
+    if missing:
+        report.warn(f"以下依赖不在目标的搜索路径里：{', '.join(missing)}")
+
+
+def missing_dependencies(info: DllInfo, profile: TargetProfile) -> list[str]:
+    """静态估算依赖能否解析。与真实加载器的结果可能不同，只作提示。"""
+    directories = _search_directories(profile)
+    missing = []
+    for name in info.imports:
+        if name.lower().startswith(API_SET_PREFIXES):
+            continue
+        if any(os.path.isfile(os.path.join(directory, name)) for directory in directories):
+            continue
+        missing.append(name)
+    return missing
+
+
+def _search_directories(profile: TargetProfile) -> list[str]:
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    directories = []
+    if profile.image_path:
+        directories.append(os.path.dirname(profile.image_path))
+    if profile.bits == 32:
+        directories.append(os.path.join(system_root, "SysWOW64"))
+    directories.append(os.path.join(system_root, "System32"))
+    directories.append(system_root)
+    directories.append(os.getcwd())
+    directories.extend(os.environ.get("PATH", "").split(os.pathsep))
+    return [directory for directory in directories if directory]
+
+
+def _recipe_options(profile: TargetProfile, info: DllInfo | None, dll_path: str) -> list[RecipeOption]:
+    ctx = RecipeContext(
+        profile=profile,
+        dll=info or DllInfo(path=dll_path),
+        dll_path=dll_path,
+        handle=0,
+        txn=Transaction(pid=profile.pid),
+        logger=Logger(),
+        timeout=0.0,
+        report=InjectionReport(),
+    )
+    options = []
+    for recipe in recipes.all_recipes():
+        usable, reason = recipe.supports(ctx)
+        options.append(RecipeOption(recipe.id, recipe.name, usable, reason))
+    return options
+
+
+def module_by_path(profile: TargetProfile, dll_path: str) -> Module | None:
+    wanted = _normalize(dll_path)
+    for module in profile.modules:
+        if _normalize(module.path) == wanted:
+            return module
+    return None
+
+
+def _normalize(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path)).replace("/", "\\")
+
+
+def inject(request: InjectionRequest) -> InjectionReport:
+    """执行一次注入并给出分级验证结果。"""
+    started = time.perf_counter()
+    report = InjectionReport(pid=request.pid, dll=os.path.abspath(request.dll_path))
+
+    pre, profile, dll_info = _inspect(request.pid, request.dll_path)
+    report.warnings.extend(pre.warnings)
+    if profile is not None:
+        report.target = profile.name
+        report.target_bits = profile.bits
+    if dll_info is not None:
+        report.dll_sha256 = dll_info.sha256
+    if not pre.can_proceed or profile is None or dll_info is None:
+        reason = pre.blockers[0] if pre.blockers else "预检未通过"
+        report.failure = Failure.blocked(reason, "按预检提示处理后重试")
+        report.elapsed_ms = _elapsed(started)
+        return report
+
+    verdict = guard.check_profile(profile)
+    if verdict.needs_confirmation and request.confirm_name.lower() != profile.name.lower():
+        report.failure = Failure.blocked(
+            f"需要确认：{verdict.reason}", f"确认要注入时加 --confirm {profile.name}"
+        )
+        report.elapsed_ms = _elapsed(started)
+        return report
+
+    recipe = _choose_recipe(pre, request.method)
+    if recipe is None:
+        report.failure = Failure.blocked(
+            f"没有可用的配方（指定的方式：{request.method}）", "用 check 命令查看每个配方不可用的原因"
+        )
+        report.elapsed_ms = _elapsed(started)
+        return report
+    report.recipe = recipe.describe()
+    report.recipe_id = recipe.id
+    report.min_success_level = Level.L2 if dll_info.sdk_exports else Level.L1
+
+    try:
+        handle = primitives.open_process(request.pid)
+    except PrimitiveError as exc:
+        report.failure = Failure.from_code(exc.api, exc.code, exc.detail)
+        report.elapsed_ms = _elapsed(started)
+        return report
+
+    txn = Transaction(pid=request.pid)
+    ctx = RecipeContext(
+        profile=profile,
+        dll=dll_info,
+        dll_path=os.path.abspath(request.dll_path),
+        handle=handle,
+        txn=txn,
+        logger=request.logger or Logger(),
+        timeout=request.timeout,
+        report=report,
+    )
+    try:
+        _execute(recipe, ctx, report)
+        if report.failure is None:
+            _verify(ctx, report, request.settle)
+    finally:
+        _cleanup(handle, txn, report)
+        primitives.close_handle(handle)
+
+    report.elapsed_ms = _elapsed(started)
+    return report
+
+
+def _elapsed(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000.0, 1)
+
+
+def _choose_recipe(pre: PreCheckReport, method: str) -> Recipe | None:
+    if method and method.lower() != "auto":
+        return recipes.get(method)
+    best = pre.best_recipe()
+    return recipes.get(best.recipe_id) if best else None
+
+
+def _execute(recipe: Recipe, ctx: RecipeContext, report: InjectionReport) -> None:
+    started = time.perf_counter()
+    ok = True
+    try:
+        recipe.run(ctx)
+    except InjectionFailure as exc:
+        ok = False
+        _fail_with_diagnosis(exc, ctx, report)
+    except PrimitiveError as exc:
+        ok = False
+        report.failure = Failure.from_code(exc.api, exc.code, exc.detail)
+    report.add_step(
+        Step(name=f"配方 {recipe.id} {recipe.name}", ok=ok, duration_ms=_elapsed(started))
+    )
+
+
+def _fail_with_diagnosis(exc: InjectionFailure, ctx: RecipeContext, report: InjectionReport) -> None:
+    if exc.diagnose:
+        code, note = diagnose.diagnose_load(ctx.profile, ctx.handle, ctx.dll_path, ctx.timeout, ctx.txn)
+        report.add_step(Step(name="诊断桩", ok=bool(code), api="LoadLibraryW", detail=note))
+        if code:
+            report.failure = Failure.from_code("LoadLibraryW", code, exc.detail)
+            return
+        if note:
+            report.warnings.append(note)
+    report.failure = Failure.from_code(exc.api, exc.code, exc.detail)
+
+
+def _verify(ctx: RecipeContext, report: InjectionReport, settle_seconds: float) -> None:
+    """L1 落位、L2 握手、L3 稳定观察。"""
+    modules = _reload_modules_until_found(ctx.profile, ctx.dll_path)
+    ctx.profile.modules = modules
+    module = module_by_path(ctx.profile, ctx.dll_path)
+
+    report.mark(Level.L0, PASSED)
+    if module is None:
+        report.mark(Level.L1, FAILED)
+        report.failure = diagnose.explain_missing_module(
+            os.path.basename(ctx.dll_path), ctx.dll.imports
+        )
+        return
+    report.module_base = module.base
+    report.mark(Level.L1, PASSED)
+
+    if "PyInjector_Ping" in ctx.dll.sdk_exports:
+        _verify_ping(ctx, report)
+    else:
+        report.mark(Level.L2, SKIPPED)
+
+    stable, warnings = primitives.settle(ctx.profile.pid, settle_seconds)
+    report.warnings.extend(warnings)
+    if stable:
+        report.mark(Level.L3, PASSED)
+    else:
+        report.mark(Level.L3, FAILED)
+        if report.failure is None:
+            report.failure = Failure.blocked(
+                "观察期内目标退出，注入可能引发了崩溃",
+                "用 --settle 0 缩短观察期，或查看系统应用日志里的错误模块",
+            )
+
+
+def _reload_modules_until_found(profile: TargetProfile, dll_path: str) -> list[Module]:
+    for _ in range(MODULE_POLL_ATTEMPTS):
+        modules = target.modules_of(profile.pid)
+        profile.modules = modules
+        if module_by_path(profile, dll_path) is not None:
+            return modules
+        time.sleep(MODULE_POLL_INTERVAL)
+    return profile.modules
+
+
+def _verify_ping(ctx: RecipeContext, report: InjectionReport) -> None:
+    """L2：远程调用 PyInjector_Ping，验证入口点执行完、导出可调用。"""
+    try:
+        address = primitives.remote_export(
+            ctx.profile, os.path.basename(ctx.dll_path), "PyInjector_Ping"
+        )
+    except PrimitiveError as exc:
+        report.mark(Level.L2, SKIPPED)
+        report.warnings.append(f"无法解析 Ping 导出：{exc}")
+        return
+    expected = PING_CHALLENGE ^ PING_MAGIC
+    thread = primitives.run_remote_thread(ctx.handle, address, PING_CHALLENGE, ctx.timeout)
+    ctx.txn.note_thread(thread.tid)
+    if thread.status == "ok" and thread.exit_code == expected:
+        report.mark(Level.L2, PASSED)
+        return
+    report.mark(Level.L2, FAILED)
+    report.warnings.append(
+        f"Ping 握手未通过（退出码 {thread.exit_code}，期望 {expected}）："
+        "DLL 已加载，但入口点可能没有执行完"
+    )
+
+
+def _cleanup(handle: int, txn: Transaction, report: InjectionReport) -> None:
+    for allocation in txn.pending_allocations():
+        primitives.free_quietly(handle, allocation, report.warnings)
+    if txn.threads:
+        report.warnings.append(
+            f"本次在目标里创建了 {len(txn.threads)} 个线程（ID：{', '.join(map(str, txn.threads))}）"
+        )
+    report.warnings.extend(txn.notes)
+
+
+def eject(pid: int, dll_path: str, timeout: float = 10.0) -> InjectionReport:
+    """远程调用 FreeLibrary 卸载 DLL，并回读模块列表确认（引用计数大于 1 时返回值会说谎）。"""
+    started = time.perf_counter()
+    report = InjectionReport(pid=pid, dll=os.path.abspath(dll_path), recipe="卸载（FreeLibrary）")
+    try:
+        profile = target.profile(pid)
+    except TargetError as exc:
+        report.failure = Failure.blocked(str(exc))
+        report.elapsed_ms = _elapsed(started)
+        return report
+
+    report.target = profile.name
+    report.target_bits = profile.bits
+    module = module_by_path(profile, dll_path)
+    if module is None:
+        report.failure = Failure.blocked(
+            f"目标里没有加载 {os.path.basename(dll_path)}", "无需卸载"
+        )
+        report.elapsed_ms = _elapsed(started)
+        return report
+    report.module_base = module.base
+
+    try:
+        handle = primitives.open_process(pid)
+    except PrimitiveError as exc:
+        report.failure = Failure.from_code(exc.api, exc.code, exc.detail)
+        report.elapsed_ms = _elapsed(started)
+        return report
+
+    try:
+        address = primitives.remote_export(profile, "kernel32.dll", "FreeLibrary")
+        thread = primitives.run_remote_thread(handle, address, module.base, timeout)
+        if thread.status != "ok":
+            report.failure = Failure.blocked(
+                "FreeLibrary 调用超时", "DLL 内可能还有线程在运行", api="FreeLibrary"
+            )
+        elif not thread.exit_code:
+            report.failure = Failure.from_code("FreeLibrary", 0, "FreeLibrary 返回 FALSE")
+        elif _module_still_present(pid, dll_path):
+            report.failure = Failure.blocked(
+                "FreeLibrary 返回成功但模块仍在（引用计数大于 1）",
+                "再执行一次卸载，或确认是否还有组件持有该模块的引用",
+                api="FreeLibrary",
+            )
+        else:
+            report.mark(Level.L1, PASSED)
+    except PrimitiveError as exc:
+        report.failure = Failure.from_code(exc.api, exc.code, exc.detail)
+    finally:
+        primitives.close_handle(handle)
+    report.elapsed_ms = _elapsed(started)
+    return report
+
+
+def _module_still_present(pid: int, dll_path: str) -> bool:
+    wanted = _normalize(dll_path)
+    for _ in range(MODULE_POLL_ATTEMPTS):
+        modules = target.modules_of(pid)
+        if not any(_normalize(module.path) == wanted for module in modules):
+            return False
+        time.sleep(MODULE_POLL_INTERVAL)
+    return True
+
+
+def describe_target(pid: int) -> TargetProfile:
+    """给 inspect 命令用。"""
+    return target.profile(pid)

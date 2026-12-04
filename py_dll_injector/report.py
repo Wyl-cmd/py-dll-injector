@@ -97,17 +97,28 @@ class Failure:
     code: int = 0
     info: ErrorInfo | None = None
     detail: str = ""
+    custom_cause: str = ""
+    custom_action: str = ""
 
     @classmethod
     def from_code(cls, api: str, code: int, detail: str = "") -> Failure:
         return cls(api=api, code=code, info=describe(code), detail=detail)
 
+    @classmethod
+    def blocked(cls, reason: str, action: str = "", api: str = "预检") -> Failure:
+        """没有错误码的失败：预检阻断、护栏拒绝、验证未达标。"""
+        return cls(api=api, code=0, info=None, detail=reason, custom_cause=reason, custom_action=action)
+
     @property
     def cause(self) -> str:
+        if self.custom_cause:
+            return self.custom_cause
         return self.info.cause if self.info else "未收录的原因"
 
     @property
     def action(self) -> str:
+        if self.custom_action:
+            return self.custom_action
         return self.info.action if self.info else "查看日志后重试"
 
     def render(self) -> list[str]:

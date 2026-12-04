@@ -1,0 +1,494 @@
+"""目标画像：进程枚举、位数、完整性级别、缓解策略、已加载模块。
+
+所有函数都是只读的：只申请 ``PROCESS_QUERY_LIMITED_INFORMATION``（必要时再加读内存权限），
+不写内存、不建线程。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from ctypes import wintypes as wt
+from dataclasses import dataclass, field
+from typing import Iterable
+
+import psutil
+
+from .winapi import (
+    INTEGRITY_LEVELS,
+    MODULEENTRY32W,
+    SYSTEM_INFO,
+    TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL,
+    api,
+)
+from .winapi._errors import normalize
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_QUERY_INFORMATION = 0x0400
+THREAD_QUERY_LIMITED_INFORMATION = 0x0800
+
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION_CLASS = 20
+TOKEN_INTEGRITY_LEVEL_CLASS = 25
+
+TH32CS_SNAPMODULE = 0x00000008
+TH32CS_SNAPMODULE32 = 0x00000010
+
+IMAGE_FILE_MACHINE_I386 = 0x014C
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
+IMAGE_FILE_MACHINE_ARMNT = 0x01C4
+IMAGE_FILE_MACHINE_ARM64 = 0xAA64
+IMAGE_FILE_MACHINE_IA64 = 0x0200
+IMAGE_FILE_MACHINE_UNKNOWN = 0x0000
+IMAGE_FILE_MACHINE_TARGET_HOST = 0x0001
+
+#: 机器常量 -> 位数。注意这与 GetNativeSystemInfo 的 wProcessorArchitecture（9/6/12）不是一套编号
+BITS_BY_MACHINE = {
+    IMAGE_FILE_MACHINE_I386: 32,
+    IMAGE_FILE_MACHINE_ARMNT: 32,
+    IMAGE_FILE_MACHINE_AMD64: 64,
+    IMAGE_FILE_MACHINE_ARM64: 64,
+    IMAGE_FILE_MACHINE_IA64: 64,
+}
+
+#: 进程的缓解策略编号（PROCESS_MITIGATION_POLICY，见 SDK winnt.h）
+#: 注意枚举里第 5 个是 ProcessMitigationOptionsMask，容易漏掉导致后面整体偏一位：
+#: 签名策略是 8，不是 7（7 是控制流防护）。
+POLICY_DYNAMIC_CODE = 2
+POLICY_EXTENSION_POINT_DISABLE = 6
+POLICY_CONTROL_FLOW_GUARD = 7
+POLICY_SIGNATURE = 8
+POLICY_IMAGE_LOAD = 10
+POLICY_SHADOW_STACK = 15
+
+POLICY_NAMES = {
+    "dynamic_code": "禁止动态代码",
+    "extension_point": "禁用扩展点",
+    "cfg": "控制流防护",
+    "signature": "仅允许微软签名镜像",
+    "image_load_no_remote": "禁止远程映像",
+    "image_load_prefer_system32": "优先 System32",
+    "shadow_stack": "影子栈",
+}
+
+
+class TargetError(RuntimeError):
+    """目标不可用：已退出、无权限、受保护。"""
+
+
+@dataclass(frozen=True)
+class Module:
+    """目标里的一个已加载模块。"""
+
+    name: str
+    path: str
+    base: int
+    size: int
+
+    @property
+    def is_32bit_path(self) -> bool:
+        return os.path.normcase(self.path).startswith(os.path.normcase(_syswow64() + os.sep))
+
+    def to_dict(self) -> dict[str, object]:
+        return {"name": self.name, "path": self.path, "base": self.base, "base_hex": f"0x{self.base:X}",
+                "size": self.size}
+
+
+@dataclass
+class TargetProfile:
+    """一个目标进程的完整画像。"""
+
+    pid: int
+    name: str = ""
+    image_path: str = ""
+    bits: int = 0
+    session_id: int = -1
+    user: str = ""
+    integrity: str = "未知"
+    integrity_level: int = 0
+    elevated: bool = False
+    protected: bool = False
+    policies: dict[str, bool] = field(default_factory=dict)
+    modules: list[Module] = field(default_factory=list)
+    create_time: float = 0.0
+    query_ok: bool = True
+    query_error: int = 0
+
+    def module_named(self, name: str) -> Module | None:
+        """按文件名找模块，不区分大小写。"""
+        lowered = name.lower()
+        for module in self.modules:
+            if module.name.lower() == lowered:
+                return module
+        return None
+
+    def policy_text(self) -> str:
+        active = [POLICY_NAMES.get(key, str(key)) for key, on in self.policies.items() if on]
+        return "、".join(active) if active else "无"
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "pid": self.pid,
+            "name": self.name,
+            "image_path": self.image_path,
+            "bits": self.bits,
+            "session_id": self.session_id,
+            "user": self.user,
+            "integrity": self.integrity,
+            "elevated": self.elevated,
+            "protected": self.protected,
+            "policies": self.policies,
+            "policy_text": self.policy_text(),
+            "modules": len(self.modules),
+            "create_time": self.create_time,
+            "query_ok": self.query_ok,
+            "query_error": self.query_error,
+        }
+
+
+@dataclass(frozen=True)
+class ProcessRow:
+    """进程列表里的一行。"""
+
+    pid: int
+    name: str
+    image_path: str
+    bits: int
+    session_id: int
+    note: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "pid": self.pid,
+            "name": self.name,
+            "image_path": self.image_path,
+            "bits": self.bits,
+            "session_id": self.session_id,
+            "note": self.note,
+        }
+
+
+def _syswow64() -> str:
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "SysWOW64")
+
+
+def open_query(pid: int) -> int:
+    """以最小权限打开目标，用于查询。调用方负责 CloseHandle。"""
+    result = api.OpenProcess.call(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not result.ok:
+        if result.error in (87,):
+            raise TargetError(f"进程 {pid} 不存在（PID 可能已被复用）")
+        if result.error == 5:
+            raise TargetError(f"无法打开进程 {pid}：拒绝访问（权限不足、目标受保护或被安全软件拦截）")
+        raise TargetError(f"无法打开进程 {pid}：错误码 {result.error}")
+    return int(result.value)
+
+
+def close(handle: int) -> None:
+    api.CloseHandle.call(handle)
+
+
+def bitness_of_handle(handle: int) -> int:
+    """判断目标进程的位数：64 或 32。"""
+    process_machine = wt.WORD(0)
+    native_machine = wt.WORD(0)
+    result = api.IsWow64Process2.call(
+        handle, ctypes.byref(process_machine), ctypes.byref(native_machine)
+    )
+    if result.ok:
+        machine = int(process_machine.value)
+        if machine == IMAGE_FILE_MACHINE_UNKNOWN:
+            # 目标与本机同架构，它自己不报告具体机器
+            return BITS_BY_MACHINE.get(int(native_machine.value), host_bits())
+        if machine == IMAGE_FILE_MACHINE_TARGET_HOST:
+            return host_bits()
+        return BITS_BY_MACHINE.get(machine, host_bits())
+    # 旧系统没有 IsWow64Process2
+    return host_bits()
+
+
+def host_bits() -> int:
+    """本机操作系统的位数。"""
+    info = SYSTEM_INFO()
+    api.GetNativeSystemInfo.call(ctypes.byref(info))
+    # wProcessorArchitecture: 0=x86, 5=ARM, 6=IA64, 9=x64, 12=ARM64
+    return 64 if int(info.wProcessorArchitecture) in (6, 9, 12) else 32
+
+
+def image_path_of_handle(handle: int) -> str:
+    buffer = ctypes.create_unicode_buffer(1024)
+    size = wt.DWORD(len(buffer))
+    result = api.QueryFullProcessImageNameW.call(handle, 0, buffer, ctypes.byref(size))
+    return buffer.value if result.ok else ""
+
+
+def integrity_of_handle(handle: int) -> tuple[str, int]:
+    """读令牌完整性级别，返回（名称, 数值）。失败返回（未知, 0）。"""
+    token = wt.HANDLE()
+    opened = api.OpenProcessToken.call(handle, TOKEN_QUERY, ctypes.byref(token))
+    if not opened.ok:
+        return ("未知", 0)
+    try:
+        needed = wt.DWORD(0)
+        api.GetTokenInformation.call(token, TOKEN_INTEGRITY_LEVEL_CLASS, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return ("未知", 0)
+        buffer = ctypes.create_string_buffer(max(int(needed.value), 16))
+        if not api.GetTokenInformation.call(
+            token, TOKEN_INTEGRITY_LEVEL_CLASS, buffer, int(needed.value), ctypes.byref(needed)
+        ).ok:
+            return ("未知", 0)
+        label = ctypes.cast(buffer, ctypes.POINTER(TOKEN_MANDATORY_LABEL)).contents
+        count_result = api.GetSidSubAuthorityCount.call(label.Label.Sid)
+        if not count_result.ok or count_result.value is None:
+            return ("未知", 0)
+        count = int(count_result.value.contents.value)
+        if count <= 0:
+            return ("未知", 0)
+        sub_result = api.GetSidSubAuthority.call(label.Label.Sid, count - 1)
+        if not sub_result.ok or sub_result.value is None:
+            return ("未知", 0)
+        level = int(sub_result.value.contents.value)
+        return (_integrity_name(level), level)
+    finally:
+        api.CloseHandle.call(token)
+
+
+def _integrity_name(level: int) -> str:
+    if level in INTEGRITY_LEVELS:
+        return INTEGRITY_LEVELS[level]
+    candidates = [value for value in INTEGRITY_LEVELS if value <= level]
+    return INTEGRITY_LEVELS[max(candidates)] if candidates else "未知"
+
+
+def elevated_of_handle(handle: int) -> bool:
+    token = wt.HANDLE()
+    if not api.OpenProcessToken.call(handle, TOKEN_QUERY, ctypes.byref(token)).ok:
+        return False
+    try:
+        elevation = TOKEN_ELEVATION()
+        needed = wt.DWORD(0)
+        ok = api.GetTokenInformation.call(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            ctypes.byref(elevation),
+            ctypes.sizeof(elevation),
+            ctypes.byref(needed),
+        )
+        return bool(ok.ok and elevation.TokenIsElevated)
+    finally:
+        api.CloseHandle.call(token)
+
+
+def protection_level(handle: int) -> int:
+    """读 PS_PROTECTION 的 Level（0 表示未受保护）。读不到按 0 处理。"""
+    buffer = ctypes.c_ubyte(0)
+    returned = wt.ULONG(0)
+    result = api.NtQueryInformationProcess.call(
+        handle, 61, ctypes.byref(buffer), 1, ctypes.byref(returned)  # ProcessProtectionInformation
+    )
+    if result.value is None:
+        return 0
+    status = normalize(result.value)
+    if status != 0:
+        return 0
+    return int(buffer.value) & 0x07
+
+
+def policies_of_handle(handle: int) -> dict[str, bool]:
+    """读一组缓解策略；任何一项读不到就标 False。"""
+
+    def read(policy_id: int, bit: int = 0) -> bool:
+        value = wt.DWORD(0)
+        ok = api.GetProcessMitigationPolicy.call(
+            handle, policy_id, ctypes.byref(value), ctypes.sizeof(value)
+        )
+        return bool(ok.ok and (value.value >> bit) & 1)
+
+    return {
+        "dynamic_code": read(POLICY_DYNAMIC_CODE),
+        "extension_point": read(POLICY_EXTENSION_POINT_DISABLE),
+        "cfg": read(POLICY_CONTROL_FLOW_GUARD),
+        "signature": read(POLICY_SIGNATURE),
+        "image_load_no_remote": read(POLICY_IMAGE_LOAD, 0),
+        "image_load_prefer_system32": read(POLICY_IMAGE_LOAD, 2),
+        "shadow_stack": read(POLICY_SHADOW_STACK),
+    }
+
+
+def modules_of(pid: int) -> list[Module]:
+    """枚举目标模块。用 SNAPMODULE|SNAPMODULE32，64 位进程也能看到 WOW64 目标的 32 位模块。"""
+    snapshot = api.CreateToolhelp32Snapshot.call(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+    if not snapshot.ok:
+        raise TargetError(f"无法枚举进程 {pid} 的模块：错误码 {snapshot.error}")
+    handle = int(snapshot.value)
+    try:
+        entry = MODULEENTRY32W()
+        entry.dwSize = ctypes.sizeof(MODULEENTRY32W)
+        first = api.Module32FirstW.call(handle, ctypes.byref(entry))
+        if not first.ok:
+            raise TargetError(f"模块枚举失败：错误码 {first.error}")
+        modules = [_module_from_entry(entry)]
+        while api.Module32NextW.call(handle, ctypes.byref(entry)).ok:
+            modules.append(_module_from_entry(entry))
+        return modules
+    finally:
+        api.CloseHandle.call(handle)
+
+
+def _module_from_entry(entry: MODULEENTRY32W) -> Module:
+    return Module(name=entry.szModule, path=entry.szExePath, base=entry.base, size=int(entry.modBaseSize))
+
+
+def session_of(pid: int) -> int:
+    session = wt.DWORD(0)
+    if not api.ProcessIdToSessionId.call(pid, ctypes.byref(session)).ok:
+        return -1
+    return int(session.value)
+
+
+def user_of(pid: int) -> str:
+    try:
+        return psutil.Process(pid).username() or ""
+    except (psutil.Error, OSError):
+        return ""
+
+
+def profile(pid: int, *, with_modules: bool = True) -> TargetProfile:
+    """采集一个进程的画像。"""
+    try:
+        process = psutil.Process(pid)
+        create_time = process.create_time()
+    except psutil.NoSuchProcess as exc:
+        raise TargetError(f"进程 {pid} 不存在") from exc
+    except psutil.Error as exc:
+        raise TargetError(f"无法查询进程 {pid}：{exc}") from exc
+
+    handle = open_query(pid)
+    try:
+        bits = bitness_of_handle(handle)
+        integrity, level = integrity_of_handle(handle)
+        result = TargetProfile(
+            pid=pid,
+            image_path=image_path_of_handle(handle),
+            bits=bits,
+            session_id=session_of(pid),
+            user=user_of(pid),
+            integrity=integrity,
+            integrity_level=level,
+            elevated=elevated_of_handle(handle),
+            protected=protection_level(handle) != 0,
+            policies=policies_of_handle(handle),
+            create_time=create_time,
+        )
+    finally:
+        close(handle)
+
+    result.name = os.path.basename(result.image_path) or _process_name(pid)
+    if with_modules:
+        result.modules = modules_of(pid)
+    return result
+
+
+def _process_name(pid: int) -> str:
+    try:
+        return psutil.Process(pid).name()
+    except (psutil.Error, OSError):
+        return ""
+
+
+def list_processes(names: Iterable[str] = (), pids: Iterable[int] = ()) -> list[ProcessRow]:
+    """枚举进程，附上位数与可注入性说明。
+
+    ``names`` 非空时只保留名字里包含任一关键字的进程；``pids`` 非空时只保留这些 PID。
+    """
+    filters = [name.lower() for name in names if name]
+    wanted_pids = {int(pid) for pid in pids}
+    rows: list[ProcessRow] = []
+    for process in psutil.process_iter(["pid", "name"]):
+        try:
+            pid = int(process.info["pid"])
+            name = process.info.get("name") or ""
+        except (psutil.Error, OSError, TypeError):
+            continue
+        if wanted_pids and pid not in wanted_pids:
+            continue
+        if filters and not any(word in name.lower() for word in filters):
+            continue
+        rows.append(row_for(pid, name))
+    rows.sort(key=lambda row: (row.name.lower(), row.pid))
+    return rows
+
+
+def row_for(pid: int, name: str = "") -> ProcessRow:
+    """取一个进程的列表行。"""
+    image_path = ""
+    bits = 0
+    session = -1
+    note = ""
+    try:
+        handle = open_query(pid)
+    except TargetError as exc:
+        return ProcessRow(pid=pid, name=name, image_path="", bits=0, session_id=-1,
+                          note=_short_reason(str(exc)) or "无法打开")
+    try:
+        bits = bitness_of_handle(handle)
+        image_path = image_path_of_handle(handle) or _fallback_path(pid)
+        session = session_of(pid)
+    finally:
+        close(handle)
+    if not name:
+        name = os.path.basename(image_path) or _process_name(pid)
+    note = _injectable_note(name, bits)
+    return ProcessRow(pid=pid, name=name, image_path=image_path, bits=bits, session_id=session, note=note)
+
+
+def _short_reason(text: str) -> str:
+    for marker in ("：", ":"):
+        if marker in text:
+            return text.split(marker, 1)[1].strip()
+    return text.strip()
+
+
+def _injectable_note(name: str, bits: int) -> str:
+    """给进程列表用的可注入性说明。规则与 guard 保持一致，但这里只做提示。"""
+    from . import guard
+
+    lowered = name.lower()
+    if lowered in guard.HARD_DENY_NAMES:
+        return "系统关键进程"
+    if lowered in guard.SECURITY_PRODUCT_NAMES:
+        return "安全软件"
+    if lowered in guard.WARN_NAMES:
+        return "桌面外壳（需确认）"
+    if bits == 0:
+        return "位数未知"
+    if host_bits() == 32 and bits == 64:
+        return "需 x64 构建"
+    return ""
+
+
+def _fallback_path(pid: int) -> str:
+    try:
+        return psutil.Process(pid).exe() or ""
+    except (psutil.Error, OSError):
+        return ""
+
+
+def find_by_name(name: str) -> list[int]:
+    """按进程名（不区分大小写，可带 .exe）找 PID。"""
+    wanted = name.lower()
+    if not wanted.endswith(".exe"):
+        wanted_exe = wanted + ".exe"
+    else:
+        wanted_exe = wanted
+    pids = []
+    for process in psutil.process_iter(["pid", "name"]):
+        try:
+            current = (process.info.get("name") or "").lower()
+            if current in (wanted, wanted_exe):
+                pids.append(int(process.info["pid"]))
+        except (psutil.Error, OSError, TypeError):
+            continue
+    return pids

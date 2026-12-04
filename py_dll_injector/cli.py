@@ -1,8 +1,4 @@
-"""命令行入口。
-
-阶段 0 只实现 ``doctor``；其余子命令的参数表先固定下来（它们是项目方案 4.4 节的契约），
-执行时明确告知属于哪个阶段，避免出现「命令存在但行为不对」的情况。
-"""
+"""命令行入口。"""
 
 from __future__ import annotations
 
@@ -11,28 +7,31 @@ import json
 import sys
 from typing import Any, Sequence
 
-from . import __version__
+from . import __version__, guard, history, pipeline, target
 from .environment import collect
+from .log import ConsoleSink, Logger, Severity
+from .pipeline import InjectionRequest
+from .report import InjectionReport, PreCheckReport
+from .target import TargetError
+from .textutil import columns, pad, truncate
 
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_USAGE = 2
 EXIT_NOT_IMPLEMENTED = 3
 
-#: 每个子命令计划在哪个阶段实现
+#: 还没实现的子命令及其所属阶段
 STAGE_OF = {
-    "list": 1,
-    "inspect": 1,
-    "check": 1,
-    "inject": 1,
-    "eject": 1,
-    "history": 1,
     "launch": 2,
     "call": 4,
     "log": 4,
     "watch": 4,
     "gui": 6,
 }
+
+
+class UsageError(RuntimeError):
+    """命令行用法问题（不是执行失败）。"""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,64 +43,70 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", metavar="命令")
 
-    doctor_parser = subparsers.add_parser("doctor", help="自检：位数、权限、系统版本、必需接口")
-    doctor_parser.add_argument("--json", action="store_true", help="以 JSON 输出")
-    doctor_parser.add_argument("-v", "--verbose", action="store_true", help="列出每个接口解析到的模块")
+    doctor = subparsers.add_parser("doctor", help="自检：位数、权限、系统版本、必需接口")
+    doctor.add_argument("--json", action="store_true", help="以 JSON 输出")
+    doctor.add_argument("-v", "--verbose", action="store_true", help="列出每个接口解析到的模块")
 
-    list_parser = subparsers.add_parser("list", help="列出进程（含位数、路径、可注入性）")
-    list_parser.add_argument("--search", default="", help="按 PID、名称或路径过滤")
-    list_parser.add_argument("--limit", type=int, default=0, help="最多显示多少条")
+    listing = subparsers.add_parser("list", help="列出进程（含位数、路径、可注入性）")
+    listing.add_argument("--search", default="", help="按 PID、名称或路径过滤")
+    listing.add_argument("--limit", type=int, default=0, help="最多显示多少条")
+    _add_output_flags(listing)
 
-    inspect_parser = subparsers.add_parser("inspect", help="显示目标画像")
-    _add_target(inspect_parser)
+    inspect = subparsers.add_parser("inspect", help="显示目标画像")
+    _add_target(inspect)
+    _add_output_flags(inspect)
 
-    check_parser = subparsers.add_parser("check", help="预检：不触碰目标，只判断可行性")
-    _add_target(check_parser)
-    check_parser.add_argument("--dll", required=True, help="要注入的 DLL")
+    check = subparsers.add_parser("check", help="预检：不触碰目标，只判断可行性")
+    _add_target(check)
+    check.add_argument("--dll", required=True, help="要注入的 DLL")
+    _add_output_flags(check)
 
-    inject_parser = subparsers.add_parser("inject", help="执行注入")
-    _add_target(inject_parser)
-    inject_parser.add_argument("--dll", required=True, help="要注入的 DLL")
-    inject_parser.add_argument("--method", default="auto", help="配方 ID，或 auto 自动选择")
-    inject_parser.add_argument("--timeout", type=float, default=10.0, help="单步等待上限（秒）")
-    inject_parser.add_argument("--settle", type=float, default=3.0, help="L3 稳定观察时长（秒）")
-    inject_parser.add_argument("--cascade", action="store_true", help="失败时按推荐顺序换下一种配方")
-    _add_output_flags(inject_parser)
+    inject = subparsers.add_parser("inject", help="执行注入")
+    _add_target(inject)
+    inject.add_argument("--dll", required=True, help="要注入的 DLL")
+    inject.add_argument("--method", default="auto", help="配方 ID（如 R1），或 auto 自动选择")
+    inject.add_argument("--timeout", type=float, default=10.0, help="单步等待上限（秒）")
+    inject.add_argument("--settle", type=float, default=3.0, help="L3 稳定观察时长（秒）")
+    inject.add_argument("--confirm", default="", help="警告级护栏（桌面外壳进程）需要输入目标进程名")
+    _add_output_flags(inject)
 
-    eject_parser = subparsers.add_parser("eject", help="卸载已注入的 DLL")
-    _add_target(eject_parser)
-    eject_parser.add_argument("--dll", required=True, help="要卸载的 DLL")
+    eject = subparsers.add_parser("eject", help="卸载已注入的 DLL")
+    _add_target(eject)
+    eject.add_argument("--dll", required=True, help="要卸载的 DLL")
+    eject.add_argument("--timeout", type=float, default=10.0, help="等待上限（秒）")
+    _add_output_flags(eject)
 
-    launch_parser = subparsers.add_parser("launch", help="启动目标并按需注入")
-    launch_parser.add_argument("exe", help="可执行文件")
-    launch_parser.add_argument("--args", default="", help="传给目标的命令行参数")
-    launch_parser.add_argument("--suspended", action="store_true", help="挂起创建，注入后再恢复")
-    launch_parser.add_argument("--mitigation", action="append", default=[], help="创建时施加的缓解策略")
-    launch_parser.add_argument("--dll", default="", help="启动后要注入的 DLL")
-    launch_parser.add_argument("--method", default="auto", help="配方 ID，或 auto")
-    _add_output_flags(launch_parser)
+    records = subparsers.add_parser("history", help="查看注入历史")
+    records.add_argument("--replay", default="", help="要重放的记录（DLL 路径或目标名）")
+    records.add_argument("--limit", type=int, default=20, help="显示条数")
+    _add_output_flags(records)
 
-    call_parser = subparsers.add_parser("call", help="远程调用目标内 DLL 的导出函数")
-    _add_target(call_parser)
-    call_parser.add_argument("--dll", required=True, help="已加载的 DLL")
-    call_parser.add_argument("--export", required=True, help="导出函数名")
-    call_parser.add_argument("--args", default="", help="逗号分隔的参数")
-    _add_output_flags(call_parser)
+    launch = subparsers.add_parser("launch", help="启动目标并按需注入")
+    launch.add_argument("exe", help="可执行文件")
+    launch.add_argument("--args", default="", help="传给目标的命令行参数")
+    launch.add_argument("--suspended", action="store_true", help="挂起创建，注入后再恢复")
+    launch.add_argument("--mitigation", action="append", default=[], help="创建时施加的缓解策略")
+    launch.add_argument("--dll", default="", help="启动后要注入的 DLL")
+    launch.add_argument("--method", default="auto", help="配方 ID，或 auto")
+    _add_output_flags(launch)
 
-    log_parser = subparsers.add_parser("log", help="跟踪 DLL 的日志通道")
-    _add_target(log_parser)
+    call = subparsers.add_parser("call", help="远程调用目标内 DLL 的导出函数")
+    _add_target(call)
+    call.add_argument("--dll", required=True, help="已加载的 DLL")
+    call.add_argument("--export", required=True, help="导出函数名")
+    call.add_argument("--args", default="", help="逗号分隔的参数")
+    _add_output_flags(call)
 
-    watch_parser = subparsers.add_parser("watch", help="等待进程出现后自动注入")
-    watch_parser.add_argument("--name", required=True, help="进程名")
-    watch_parser.add_argument("--dll", required=True, help="要注入的 DLL")
-    watch_parser.add_argument("--timeout", type=float, default=0.0, help="等待上限（秒），0 表示不限")
+    log = subparsers.add_parser("log", help="跟踪 DLL 的日志通道")
+    _add_target(log)
 
-    history_parser = subparsers.add_parser("history", help="查看或重放注入历史")
-    history_parser.add_argument("--replay", default="", help="要重放的记录 ID")
-    history_parser.add_argument("--limit", type=int, default=20, help="显示条数")
+    watch = subparsers.add_parser("watch", help="等待进程出现后自动注入")
+    watch.add_argument("--name", required=True, help="进程名")
+    watch.add_argument("--dll", required=True, help="要注入的 DLL")
+    watch.add_argument("--timeout", type=float, default=0.0, help="等待上限（秒），0 表示不限")
 
-    gui_parser = subparsers.add_parser("gui", help="打开图形界面")
-    gui_parser.add_argument("--pid", type=int, default=0, help="启动后预选的目标")
+    gui = subparsers.add_parser("gui", help="打开图形界面")
+    gui.add_argument("--pid", type=int, default=0, help="启动后预选的目标")
 
     return parser
 
@@ -119,17 +124,21 @@ def _add_output_flags(parser: argparse.ArgumentParser) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-
     if not getattr(args, "command", None):
         parser.print_help()
         return EXIT_OK
 
-    if args.command == "doctor":
-        return _cmd_doctor(args)
+    handler = _HANDLERS.get(args.command)
+    if handler is None:
+        stage = STAGE_OF.get(args.command, 0)
+        _emit(f"命令 {args.command} 属于阶段 {stage}，尚未实现。进度见 项目方案.md 第 11 节。", sys.stderr)
+        return EXIT_NOT_IMPLEMENTED
 
-    stage = STAGE_OF.get(args.command, 0)
-    _emit(f"命令 {args.command} 属于阶段 {stage}，尚未实现。进度见 项目方案.md 第 11 节。", sys.stderr)
-    return EXIT_NOT_IMPLEMENTED
+    try:
+        return handler(args)
+    except UsageError as exc:
+        _emit(f"用法错误：{exc}", sys.stderr)
+        return EXIT_USAGE
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -139,6 +148,171 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     else:
         _emit(report.render(verbose=args.verbose))
     return EXIT_OK if report.can_run else EXIT_FAIL
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    names, pids = [], []
+    if args.search:
+        if args.search.isdigit():
+            pids.append(int(args.search))
+        else:
+            names.append(args.search)
+    rows = target.list_processes(names, pids)
+    if args.limit:
+        rows = rows[: args.limit]
+    if args.json:
+        _emit(json.dumps([row.to_dict() for row in rows], ensure_ascii=False, indent=2))
+        return EXIT_OK
+    _emit(_render_rows(rows))
+    return EXIT_OK
+
+
+def _render_rows(rows: list[target.ProcessRow]) -> str:
+    if not rows:
+        return "没有匹配的进程"
+    widths = [7, 4, 5, 26, 14, 0]
+    aligns = ["right", "left", "left", "left", "left", "left"]
+    lines = [columns(["PID", "位数", "会话", "名称", "说明", "路径"], widths, aligns)]
+    for row in rows:
+        lines.append(
+            columns(
+                [
+                    str(row.pid),
+                    str(row.bits) if row.bits else "?",
+                    str(row.session_id),
+                    truncate(row.name, 25),
+                    truncate(row.note, 13),
+                    row.image_path,
+                ],
+                widths,
+                aligns,
+            )
+        )
+    lines.append(f"共 {len(rows)} 个进程")
+    return "\n".join(lines)
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    pid = _resolve_target(args)
+    try:
+        profile = pipeline.describe_target(pid)
+    except TargetError as exc:
+        raise UsageError(str(exc)) from exc
+    data = profile.to_dict()
+    data["guard"] = guard.check_profile(profile).to_dict()
+    data["module_list"] = [module.to_dict() for module in profile.modules]
+    if args.json:
+        _emit(json.dumps(data, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    _emit(_render_profile(profile, data["guard"]))
+    return EXIT_OK
+
+
+def _render_profile(profile: target.TargetProfile, verdict: dict[str, str]) -> str:
+    guard_titles = {guard.ALLOW: "允许", guard.WARN: "需要确认", guard.DENY: "拒绝"}
+    lines = [f"目标：{profile.name}（pid {profile.pid}）"]
+    lines.append(f"  路径    : {profile.image_path}")
+    lines.append(f"  位数    : {profile.bits or '未知'}")
+    lines.append(f"  会话/用户: {profile.session_id} / {profile.user or '未知'}")
+    lines.append(f"  完整性  : {profile.integrity}{'（已提权）' if profile.elevated else ''}")
+    lines.append(f"  受保护  : {'是' if profile.protected else '否'}")
+    lines.append(f"  缓解策略: {profile.policy_text()}")
+    level = guard_titles.get(verdict.get("level", ""), verdict.get("level", ""))
+    reason = f"（{verdict['reason']}）" if verdict.get("reason") else ""
+    lines.append(f"  护栏    : {level}{reason}")
+    lines.append(f"  已加载  : {len(profile.modules)} 个模块")
+    for module in profile.modules[:40]:
+        lines.append(f"    0x{module.base:X}  {pad(module.name, 28)}{module.path}")
+    if len(profile.modules) > 40:
+        lines.append(f"    ……另有 {len(profile.modules) - 40} 个")
+    return "\n".join(lines)
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    pid = _resolve_target(args)
+    report = pipeline.precheck(pid, args.dll)
+    return _report_precheck(report, args.json)
+
+
+def _report_precheck(report: PreCheckReport, as_json: bool) -> int:
+    if as_json:
+        _emit(report.to_json())
+    else:
+        _emit(report.render())
+    return EXIT_OK if report.can_proceed else EXIT_FAIL
+
+
+def _cmd_inject(args: argparse.Namespace) -> int:
+    pid = _resolve_target(args)
+    request = InjectionRequest(
+        pid=pid,
+        dll_path=args.dll,
+        method=args.method,
+        timeout=args.timeout,
+        settle=args.settle,
+        confirm_name=args.confirm,
+        logger=_logger(args.verbose),
+    )
+    report = pipeline.inject(request)
+    history.record(report)
+    return _report_injection(report, args.json)
+
+
+def _report_injection(report: InjectionReport, as_json: bool) -> int:
+    if as_json:
+        _emit(report.to_json())
+    else:
+        _emit(report.render())
+    return EXIT_OK if report.ok else EXIT_FAIL
+
+
+def _cmd_eject(args: argparse.Namespace) -> int:
+    pid = _resolve_target(args)
+    report = pipeline.eject(pid, args.dll, args.timeout)
+    history.record(report, action="eject")
+    return _report_injection(report, args.json)
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    if args.replay:
+        entry = history.find(args.replay)
+        if entry is None:
+            raise UsageError(f"找不到与 {args.replay} 匹配的记录")
+        dll = entry.get("dll", "")
+        name = entry.get("target", "")
+        pids = target.find_by_name(name) if name else []
+        if not pids:
+            raise UsageError(f"记录里的目标 {name} 当前没有运行，无法重放")
+        request = InjectionRequest(pid=pids[0], dll_path=dll, method=entry.get("recipe") or "auto")
+        report = pipeline.inject(request)
+        history.record(report)
+        return _report_injection(report, args.json)
+    entries = history.recent(args.limit)
+    if args.json:
+        _emit(json.dumps(entries, ensure_ascii=False, indent=2))
+    else:
+        _emit(history.render(entries))
+    return EXIT_OK
+
+
+def _resolve_target(args: argparse.Namespace) -> int:
+    if args.name:
+        pids = target.find_by_name(args.name)
+        if not pids:
+            raise UsageError(f"没有找到进程 {args.name}")
+        if len(pids) > 1:
+            raise UsageError(f"{args.name} 有多个实例（{', '.join(map(str, pids))}），请改用 PID")
+        return pids[0]
+    if args.target:
+        if not str(args.target).isdigit():
+            raise UsageError(f"目标应该是 PID，收到 {args.target!r}")
+        return int(args.target)
+    raise UsageError("需要给 PID，或用 --name 指定进程名")
+
+
+def _logger(verbose: bool) -> Logger:
+    sink = ConsoleSink(min_severity=Severity.DEBUG if verbose else Severity.INFO)
+    return Logger([sink])
 
 
 def _emit(text: str, stream: Any = None) -> None:
@@ -153,3 +327,17 @@ def _emit(text: str, stream: Any = None) -> None:
     flush = getattr(out, "flush", None)
     if flush is not None:
         flush()
+
+
+_HANDLERS = {
+    "doctor": _cmd_doctor,
+    "list": _cmd_list,
+    "inspect": _cmd_inspect,
+    "check": _cmd_check,
+    "inject": _cmd_inject,
+    "eject": _cmd_eject,
+    "history": _cmd_history,
+}
+
+#: 已实现的子命令
+IMPLEMENTED = frozenset(_HANDLERS)

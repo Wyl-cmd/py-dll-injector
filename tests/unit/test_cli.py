@@ -7,7 +7,7 @@ import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
-from py_dll_injector.cli import EXIT_NOT_IMPLEMENTED, EXIT_OK, STAGE_OF, main
+from py_dll_injector.cli import EXIT_FAIL, EXIT_NOT_IMPLEMENTED, EXIT_OK, IMPLEMENTED, STAGE_OF, main
 
 
 def run(argv: list[str]) -> tuple[int, str, str]:
@@ -56,20 +56,52 @@ class DoctorTest(unittest.TestCase):
 class SkeletonTest(unittest.TestCase):
     def test_unimplemented_commands_report_their_stage(self) -> None:
         cases = [
-            (["list"], "list"),
-            (["inject", "1234", "--dll", "a.dll"], "inject"),
-            (["check", "1234", "--dll", "a.dll"], "check"),
             (["launch", "a.exe"], "launch"),
+            (["log", "1234"], "log"),
+            (["watch", "--name", "a.exe", "--dll", "b.dll"], "watch"),
+            (["gui"], "gui"),
         ]
         for argv, command in cases:
             code, _, err = run(argv)
             self.assertEqual(code, EXIT_NOT_IMPLEMENTED, msg=command)
             self.assertIn(f"阶段 {STAGE_OF[command]}", err, msg=command)
 
-    def test_every_command_has_a_stage(self) -> None:
-        parser_commands = {"doctor", "list", "inspect", "check", "inject", "eject", "launch", "call", "log", "watch",
-                           "history", "gui"}
-        self.assertEqual(set(STAGE_OF) | {"doctor"}, parser_commands)
+    def test_every_command_is_either_implemented_or_staged(self) -> None:
+        commands = {"doctor", "list", "inspect", "check", "inject", "eject", "launch", "call", "log", "watch",
+                    "history", "gui"}
+        self.assertEqual(IMPLEMENTED | set(STAGE_OF), commands)
+        self.assertFalse(IMPLEMENTED & set(STAGE_OF), "同一个命令不能既实现又标为待实现")
+
+    def test_list_runs(self) -> None:
+        code, out, _ = run(["list", "--limit", "3"])
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("PID", out)
+
+    def test_list_json(self) -> None:
+        code, out, _ = run(["list", "--limit", "2", "--json"])
+        self.assertEqual(code, EXIT_OK)
+        rows = json.loads(out)
+        self.assertLessEqual(len(rows), 2)
+
+    def test_usage_error_for_missing_target(self) -> None:
+        code, _, err = run(["inspect"])
+        self.assertEqual(code, 2)
+        self.assertIn("用法错误", err)
+
+    def test_usage_error_for_unknown_name(self) -> None:
+        code, _, err = run(["inspect", "--name", "绝对不存在的进程名.exe"])
+        self.assertEqual(code, 2)
+        self.assertIn("没有找到进程", err)
+
+    def test_check_blocks_missing_target_process(self) -> None:
+        code, out, _ = run(["check", "999999", "--dll", "x.dll"])
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertIn("预检结果", out)
+
+    def test_history_runs(self) -> None:
+        code, out, _ = run(["history", "--limit", "3"])
+        self.assertEqual(code, EXIT_OK)
+        self.assertTrue(out.strip())
 
 
 if __name__ == "__main__":

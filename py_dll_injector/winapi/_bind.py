@@ -24,7 +24,7 @@ _POINTER_BITS = ctypes.sizeof(ctypes.c_void_p) * 8
 INVALID_HANDLE_VALUE = (1 << _POINTER_BITS) - 1
 
 #: 允许的成功判定方式
-SUCCESS_KINDS = ("bool", "handle", "ntstatus", "dword", "always")
+SUCCESS_KINDS = ("bool", "handle", "ntstatus", "dword", "pointer", "always")
 
 
 class ApiUnavailable(RuntimeError):
@@ -60,6 +60,10 @@ def is_success(kind: str, value: Any) -> bool:
     if kind == "dword":
         # SuspendThread / ResumeThread 用 0xFFFFFFFF 表示失败
         return value != 0xFFFFFFFF
+    if kind == "pointer":
+        # 返回指针的接口（例如 GetSidSubAuthority）失败时给 NULL。
+        # 注意不能走 int(value)：ctypes 的指针对象转 int 会抛 TypeError。
+        return value is not None
     if kind == "always":
         return True
     raise ValueError(f"未知的成功判定方式: {kind}")

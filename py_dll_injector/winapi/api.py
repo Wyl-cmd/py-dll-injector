@@ -81,7 +81,8 @@ FreeLibrary = define("FreeLibrary", wt.BOOL, [wt.HMODULE])
 
 # ---------------------------------------------------------------- 缓解策略与令牌
 
-#: PROCESS_MITIGATION_POLICY 的取值见 SDK winnt.h，注意 ProcessSignaturePolicy 是 7 不是 8
+#: PROCESS_MITIGATION_POLICY 的取值见 SDK winnt.h。枚举里 ProcessMitigationOptionsMask 占一位，
+#: 漏掉会让 6 之后的编号整体偏一：ProcessSignaturePolicy 是 8，ProcessControlFlowGuardPolicy 是 7。
 GetProcessMitigationPolicy = define(
     "GetProcessMitigationPolicy", wt.BOOL, [wt.HANDLE, ctypes.c_int, PVOID, SIZE_T]
 )
@@ -122,3 +123,26 @@ SetProcessValidCallTargets = define(
 )
 #: 阶段 0 的自检用
 IsUserAnAdmin = define("IsUserAnAdmin", wt.BOOL, [], modules=("shell32",))
+
+# ---------------------------------------------------------------- 完整性级别（阶段 1）
+
+GetSidSubAuthorityCount = define(
+    "GetSidSubAuthorityCount",
+    ctypes.POINTER(ctypes.c_ubyte),
+    [PVOID],
+    modules=("advapi32", "kernelbase"),
+    kind="pointer",
+)
+GetSidSubAuthority = define(
+    "GetSidSubAuthority",
+    ctypes.POINTER(wt.DWORD),
+    [PVOID, wt.DWORD],
+    modules=("advapi32", "kernelbase"),
+    kind="pointer",
+)
+
+# ---------------------------------------------------------------- 签名验证（阶段 1）
+
+WinVerifyTrust = define(
+    "WinVerifyTrust", ctypes.c_long, [wt.HWND, PVOID, PVOID], modules=("wintrust",)
+)

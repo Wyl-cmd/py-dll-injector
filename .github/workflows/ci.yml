@@ -25,7 +25,12 @@ jobs:
         run: python -m ruff check .
 
       - name: 单元测试
-        run: python -m pytest -m "not e2e" -v
+        run: python -m pytest tests/unit -v
+
+      - name: 端到端测试
+        run: python -m pytest tests/e2e -v
+        env:
+          PYINJECTOR_E2E: "1"
 
       - name: 自检
         run: python -m py_dll_injector doctor

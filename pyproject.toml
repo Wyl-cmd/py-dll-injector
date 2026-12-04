@@ -49,6 +49,3 @@ select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "e2e: 需要真实注入的端到端测试（阶段 2 起）",
-]

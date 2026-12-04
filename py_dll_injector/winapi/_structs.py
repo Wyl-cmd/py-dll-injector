@@ -50,5 +50,63 @@ class TOKEN_ELEVATION(ctypes.Structure):
     _fields_ = [("TokenIsElevated", wt.DWORD)]
 
 
+class SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Sid", wt.LPVOID), ("Attributes", wt.DWORD)]
+
+
+class TOKEN_MANDATORY_LABEL(ctypes.Structure):
+    _fields_ = [("Label", SID_AND_ATTRIBUTES)]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wt.DWORD),
+        ("Data2", wt.WORD),
+        ("Data3", wt.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class WINTRUST_FILE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wt.DWORD),
+        ("pcwszFilePath", wt.LPCWSTR),
+        ("hFile", wt.HANDLE),
+        ("pgKnownSubject", wt.LPVOID),
+    ]
+
+
+class WINTRUST_DATA(ctypes.Structure):
+    """字段顺序必须与 SDK 的 wintrust.h 一致，``cbStruct`` 会被 API 校验。"""
+
+    _fields_ = [
+        ("cbStruct", wt.DWORD),
+        ("pPolicyCallbackData", wt.LPVOID),
+        ("pSIPClientData", wt.LPVOID),
+        ("dwUIChoice", wt.DWORD),
+        ("fdwRevocationChecks", wt.DWORD),
+        ("dwUnionChoice", wt.DWORD),
+        ("pFile", ctypes.POINTER(WINTRUST_FILE_INFO)),
+        ("dwStateAction", wt.DWORD),
+        ("hWVTStateData", wt.HANDLE),
+        ("pwszURLReference", wt.LPWSTR),
+        ("dwProvFlags", wt.DWORD),
+        ("dwUIContext", wt.DWORD),
+        ("pSignatureSettings", wt.LPVOID),
+    ]
+
+
+#: 完整性级别（RID 的高位字节）
+INTEGRITY_LEVELS = {
+    0x0000: "不可信",
+    0x1000: "低",
+    0x2000: "中",
+    0x2100: "中+",
+    0x3000: "高",
+    0x4000: "系统",
+    0x5000: "受保护",
+}
+
+
 #: GetNativeSystemInfo 的架构编号
 ARCHITECTURES = {0: "x86", 5: "ARM", 6: "IA64", 9: "x64", 12: "ARM64"}

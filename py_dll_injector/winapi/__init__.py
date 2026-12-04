@@ -18,16 +18,31 @@ from ._bind import (
     is_success,
 )
 from ._errors import ErrorInfo, describe, format_code, normalize
-from ._structs import ARCHITECTURES, MODULEENTRY32W, SYSTEM_INFO, TOKEN_ELEVATION
+from ._structs import (
+    ARCHITECTURES,
+    GUID,
+    INTEGRITY_LEVELS,
+    MODULEENTRY32W,
+    SYSTEM_INFO,
+    TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL,
+    WINTRUST_DATA,
+    WINTRUST_FILE_INFO,
+)
 
 __all__ = [
     "ARCHITECTURES",
+    "GUID",
+    "INTEGRITY_LEVELS",
     "INVALID_HANDLE_VALUE",
     "MODULEENTRY32W",
     "PVOID",
     "SIZE_T",
     "SYSTEM_INFO",
     "TOKEN_ELEVATION",
+    "TOKEN_MANDATORY_LABEL",
+    "WINTRUST_DATA",
+    "WINTRUST_FILE_INFO",
     "Api",
     "ApiUnavailable",
     "CallResult",
