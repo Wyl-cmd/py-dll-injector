@@ -1,0 +1,23 @@
+# 本地环境
+venv/
+.venv/
+
+# 构建产物
+build/
+dist/
+*.egg-info/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# 测试与调试产物
+*.pdb
+*.ilk
+*.log
+
+# 编辑器
+.vscode/
+.idea/

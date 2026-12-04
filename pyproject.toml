@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "py-dll-injector"
+version = "0.1.0"
+description = "Windows DLL 注入工具：可验证的注入内核、多种注入手法、调试套件"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "py-dll-injector contributors" }]
+keywords = ["dll-injection", "windows", "debugging", "reverse-engineering"]
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "psutil>=5.9",
+    "pefile>=2023.2.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.5",
+    "capstone>=5.0",
+]
+build = [
+    "pyinstaller>=6.0",
+]
+
+[project.scripts]
+pyinjector = "py_dll_injector.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["py_dll_injector*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+# 旧的单文件 GUI 等阶段 6 整体重写，暂时不纳入风格检查
+extend-exclude = ["dll_injector_gui.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "e2e: 需要真实注入的端到端测试（阶段 2 起）",
+]
