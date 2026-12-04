@@ -65,7 +65,8 @@ def _inspect(pid: int, dll_path: str) -> tuple[PreCheckReport, TargetProfile | N
     dll_path = os.path.abspath(dll_path)
 
     try:
-        profile = target.profile(pid)
+        # 等一小会加载器：刚启动的进程会有几十毫秒枚举不到模块，此时取不到函数地址
+        profile = target.profile(pid, wait_modules=1.0)
     except TargetError as exc:
         report.block(f"目标不可用：{exc}")
         return (report, None, None)

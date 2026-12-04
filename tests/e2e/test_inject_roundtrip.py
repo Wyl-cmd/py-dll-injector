@@ -52,10 +52,12 @@ class Child:
             if self.process.poll() is not None:
                 raise RuntimeError(f"子进程提前退出：{command[0]}")
             try:
-                target.profile(self.pid, with_modules=True)
-                return
+                profile = target.profile(self.pid)
+                if profile.modules_ok and profile.modules:
+                    return
             except target.TargetError:
-                time.sleep(0.1)
+                pass
+            time.sleep(0.1)
         raise RuntimeError("子进程没有就绪")
 
     def close(self) -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
 from typing import Iterable
@@ -357,8 +358,12 @@ def user_of(pid: int) -> str:
         return ""
 
 
-def profile(pid: int, *, with_modules: bool = True) -> TargetProfile:
-    """采集一个进程的画像。"""
+def profile(pid: int, *, with_modules: bool = True, wait_modules: float = 0.0) -> TargetProfile:
+    """采集一个进程的画像。
+
+    ``wait_modules`` 大于 0 时，会在该时长内等待加载器建立模块链——刚启动的进程和
+    挂起创建的进程都会有一段时间枚举不到模块，此时拿到空列表会让后续取函数地址失败。
+    """
     try:
         process = psutil.Process(pid)
         create_time = process.create_time()
@@ -389,12 +394,19 @@ def profile(pid: int, *, with_modules: bool = True) -> TargetProfile:
 
     result.name = os.path.basename(result.image_path) or _process_name(pid)
     if with_modules:
-        try:
-            result.modules = modules_of(pid)
-        except TargetError:
-            # 挂起创建的进程还没建立模块链，枚举会返回 299（只复制了一部分）。
-            # 这不是致命错误：调用方应先恢复进程再核对模块。
-            result.modules_ok = False
+        deadline = time.monotonic() + max(0.0, wait_modules)
+        while True:
+            try:
+                result.modules = modules_of(pid)
+                result.modules_ok = True
+            except TargetError:
+                # 挂起创建的进程还没建立模块链，枚举会返回 299（只复制了一部分）。
+                # 这不是致命错误：调用方应先恢复进程再核对模块。
+                result.modules = []
+                result.modules_ok = False
+            if result.modules or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
     return result
 
 
