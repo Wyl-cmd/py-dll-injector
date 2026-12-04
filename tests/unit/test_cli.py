@@ -7,7 +7,7 @@ import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
-from py_dll_injector.cli import EXIT_FAIL, EXIT_NOT_IMPLEMENTED, EXIT_OK, IMPLEMENTED, STAGE_OF, main
+from py_dll_injector.cli import EXIT_FAIL, EXIT_OK, IMPLEMENTED, STAGE_OF, main
 
 
 def run(argv: list[str]) -> tuple[int, str, str]:
@@ -69,14 +69,10 @@ class DoctorTest(unittest.TestCase):
 
 
 class SkeletonTest(unittest.TestCase):
-    def test_unimplemented_commands_report_their_stage(self) -> None:
-        cases = [
-            (["gui"], "gui"),
-        ]
-        for argv, command in cases:
-            code, _, err = run(argv)
-            self.assertEqual(code, EXIT_NOT_IMPLEMENTED, msg=command)
-            self.assertIn(f"阶段 {STAGE_OF[command]}", err, msg=command)
+    def test_all_commands_implemented(self) -> None:
+        # gui 会打开窗口，不能在单元测试里调用；只检查它已经登记为实现
+        self.assertIn("gui", IMPLEMENTED)
+        self.assertEqual(STAGE_OF, {}, msg="STAGE_OF 应当为空：所有命令都已实现")
 
     def test_every_command_is_either_implemented_or_staged(self) -> None:
         commands = {"doctor", "list", "inspect", "check", "inject", "eject", "launch", "call", "log", "watch",

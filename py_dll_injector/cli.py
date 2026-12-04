@@ -23,10 +23,8 @@ EXIT_FAIL = 1
 EXIT_USAGE = 2
 EXIT_NOT_IMPLEMENTED = 3
 
-#: 还没实现的子命令及其所属阶段
-STAGE_OF = {
-    "gui": 6,
-}
+#: 还没实现的子命令及其所属阶段（现在全部命令都已实现）
+STAGE_OF: dict[str, int] = {}
 
 
 class UsageError(RuntimeError):
@@ -469,6 +467,12 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         time.sleep(0.5)
 
 
+def _cmd_gui(args: argparse.Namespace) -> int:
+    from . import gui
+
+    return gui.main(args.pid)
+
+
 _HANDLERS = {
     "doctor": _cmd_doctor,
     "list": _cmd_list,
@@ -481,6 +485,7 @@ _HANDLERS = {
     "call": _cmd_call,
     "log": _cmd_log,
     "watch": _cmd_watch,
+    "gui": _cmd_gui,
 }
 
 #: 已实现的子命令
