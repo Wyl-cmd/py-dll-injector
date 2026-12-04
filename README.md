@@ -25,6 +25,14 @@ Windows 下的 DLL 注入工具，用 Python 编写，注入相关的系统调�
 - Python 3.9 – 3.13。推荐 64 位：64 位工具既能注入 64 位目标，也能注入 32 位目标。
 - 列出进程、预检不需要管理员权限；注入完整性级别更高的进程（多数系统进程、以管理员身份运行的程序）需要。
 
+## 下载
+
+已发布的 Windows x64 构建：[Releases · v0.1.0](https://github.com/Wyl-cmd/py-dll-injector/releases/tag/v0.1.0)
+
+解压后运行 `pyinjector.exe doctor` 自检，或用 `pyinjector.exe gui` 打开界面。
+zip 的 SHA256 也会附在发布页的 `SHA256SUMS.txt` 里；当前构建的校验和是
+`6ccdaa0eac11eb59ff0ae6e8d3c35d13a4672ced03211426b20a7d027ba55204`。
+
 ## 安装
 
 ```bash
