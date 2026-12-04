@@ -193,3 +193,51 @@ def loader_stub(bits: int, load_library_ex_w: int, get_last_error: int, flags: i
         code += b"\xC3"                                               # ret
         return bytes(code)
     raise ShellcodeError(f"不支持的位数: {bits}")
+
+
+def call_stub(
+    bits: int,
+    function: int,
+    arg_count: int,
+    data_address: int,
+    out_address: int,
+    cdecl: bool = True,
+) -> bytes:
+    """远程调用的桩：从数据块取参数，调用目标函数，把返回值写回数据块。
+
+    线程退出码只有 32 位，不够装指针宽度的返回值，所以用 ``out_address`` 带回完整值，
+    线程返回 0。x64 固定读 4 个参数（数据块里多出来的位置填 0）；x86 按从右往左压栈，
+    ``cdecl`` 为真时由调用方（桩）清栈，为假时按 stdcall 交给被调方清。
+    """
+    if arg_count > (4 if bits == 64 else 16):
+        raise ShellcodeError(f"{bits} 位下最多传 {4 if bits == 64 else 16} 个参数")
+    word = 8 if bits == 64 else 4
+    if bits == 64:
+        code = bytearray()
+        code += b"\x48\x83\xEC\x28"                                   # sub rsp, 0x28
+        code += b"\x49\xBA" + struct.pack("<Q", data_address)         # mov r10, data
+        code += b"\x49\x8B\x0A"                                       # mov rcx, [r10]
+        code += b"\x49\x8B\x52\x08"                                   # mov rdx, [r10+8]
+        code += b"\x4D\x8B\x42\x10"                                   # mov r8, [r10+16]
+        code += b"\x4D\x8B\x4A\x18"                                   # mov r9, [r10+24]
+        code += b"\x48\xB8" + struct.pack("<Q", function)             # mov rax, f
+        code += b"\xFF\xD0"                                           # call rax
+        code += b"\x49\xBA" + struct.pack("<Q", out_address)          # mov r10, out
+        code += b"\x49\x89\x02"                                       # mov [r10], rax
+        code += b"\x31\xC0"                                           # xor eax, eax
+        code += b"\x48\x83\xC4\x28"                                   # add rsp, 0x28
+        code += b"\xC3"                                               # ret
+        return bytes(code)
+    if bits == 32:
+        code = bytearray()
+        for index in reversed(range(arg_count)):
+            code += b"\xFF\x35" + struct.pack("<I", data_address + index * word)  # push dword [data+4i]
+        code += b"\xB8" + struct.pack("<I", function)                 # mov eax, f
+        code += b"\xFF\xD0"                                           # call eax
+        if cdecl and arg_count:
+            code += b"\x83\xC4" + struct.pack("<B", arg_count * word) # add esp, 4*n
+        code += b"\xA3" + struct.pack("<I", out_address)              # mov [out], eax
+        code += b"\x31\xC0"                                           # xor eax, eax
+        code += b"\xC3"                                               # ret
+        return bytes(code)
+    raise ShellcodeError(f"不支持的位数: {bits}")

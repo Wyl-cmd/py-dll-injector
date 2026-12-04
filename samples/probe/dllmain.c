@@ -13,6 +13,12 @@ LRESULT CALLBACK PyInjector_HookProc(int code, WPARAM wparam, LPARAM lparam)
     return CallNextHookEx(NULL, code, wparam, lparam);
 }
 
+/* 远程调用示例：两个整数相加。x86 上按 cdecl 调用。 */
+int PyInjector_Add(int a, int b)
+{
+    return a + b;
+}
+
 BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 {
     (void)reserved;

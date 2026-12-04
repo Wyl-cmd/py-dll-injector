@@ -118,6 +118,31 @@ GetModuleHandleW = define("GetModuleHandleW", wt.HMODULE, [wt.LPCWSTR], kind="ha
 GetProcAddress = define("GetProcAddress", PVOID, [wt.HMODULE, wt.LPCSTR])
 LoadLibraryW = define("LoadLibraryW", wt.HMODULE, [wt.LPCWSTR], kind="handle")
 FreeLibrary = define("FreeLibrary", wt.BOOL, [wt.HMODULE])
+# ---------------------------------------------------------------- 日志通道（阶段 4）
+
+CreateNamedPipeW = define(
+    "CreateNamedPipeW",
+    wt.HANDLE,
+    [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, PVOID],
+    kind="handle",
+)
+ConnectNamedPipe = define("ConnectNamedPipe", wt.BOOL, [wt.HANDLE, PVOID])
+DisconnectNamedPipe = define("DisconnectNamedPipe", wt.BOOL, [wt.HANDLE])
+ReadFile = define(
+    "ReadFile", wt.BOOL, [wt.HANDLE, PVOID, wt.DWORD, ctypes.POINTER(wt.DWORD), PVOID]
+)
+CreateFileW = define(
+    "CreateFileW",
+    wt.HANDLE,
+    [wt.LPCWSTR, wt.DWORD, wt.DWORD, PVOID, wt.DWORD, wt.DWORD, wt.HANDLE],
+    kind="handle",
+)
+WriteFile = define(
+    "WriteFile", wt.BOOL, [wt.HANDLE, PVOID, wt.DWORD, ctypes.POINTER(wt.DWORD), PVOID]
+)
+GetExitCodeProcess = define(
+    "GetExitCodeProcess", wt.BOOL, [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+)
 GetLastError = define("GetLastError", wt.DWORD, [], modules=("kernel32", "kernelbase"), kind="always")
 
 # ---------------------------------------------------------------- 缓解策略与令牌

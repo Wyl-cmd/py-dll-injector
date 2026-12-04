@@ -29,7 +29,9 @@ ACCESS_QUERY_INFORMATION = 0x0400
 ACCESS_QUERY_LIMITED = 0x1000
 
 #: R1 这类「写路径 + 建线程」真正需要的权限，不含 VM_READ
-ACCESS_INJECT = ACCESS_CREATE_THREAD | ACCESS_VM_OPERATION | ACCESS_VM_WRITE | ACCESS_QUERY_LIMITED
+ACCESS_SYNCHRONIZE = 0x00100000
+#: 注入所需的最小权限；带 SYNCHRONIZE 是为了在目标退出后仍能读到退出码（崩溃归因）
+ACCESS_INJECT = ACCESS_CREATE_THREAD | ACCESS_VM_OPERATION | ACCESS_VM_WRITE | ACCESS_QUERY_LIMITED | ACCESS_SYNCHRONIZE
 
 MEM_COMMIT = 0x1000
 MEM_RESERVE = 0x2000
@@ -294,18 +296,27 @@ def remote_export(
     return module.base + rva
 
 
-def settle(pid: int, seconds: float, poll: float = 0.25) -> tuple[bool, list[str]]:
-    """L3 稳定观察：观察期内目标是否还活着。返回（是否稳定, 告警）。"""
+def exit_code_of(handle: int) -> int | None:
+    """读进程退出码（需要在目标还活着时就用 SYNCHRONIZE 权限持有句柄）。"""
+    code = wt.DWORD(0)
+    result = api.GetExitCodeProcess.call(handle, ctypes.byref(code))
+    return int(code.value) if result.ok else None
+
+
+def settle(
+    pid: int, seconds: float, poll: float = 0.25, handle: int | None = None
+) -> tuple[bool, list[str], int | None]:
+    """L3 稳定观察：观察期内目标是否还活着。返回（是否稳定, 告警, 退出码）。"""
     if seconds <= 0:
-        return (True, [])
+        return (True, [], None)
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if not _process_alive(pid):
-            return (False, [f"观察期内目标进程 {pid} 已退出"])
+            return (False, [f"观察期内目标进程 {pid} 已退出"], exit_code_of(handle) if handle else None)
         time.sleep(min(poll, max(0.0, deadline - time.monotonic())))
     if not _process_alive(pid):
-        return (False, [f"观察期末目标进程 {pid} 已退出"])
-    return (True, [])
+        return (False, [f"观察期末目标进程 {pid} 已退出"], exit_code_of(handle) if handle else None)
+    return (True, [], None)
 
 
 def _process_alive(pid: int) -> bool:

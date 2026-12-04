@@ -57,7 +57,11 @@ int PyInjector_Log(const char *message)
     }
     pipe = g_pipe;
     if (pipe != INVALID_HANDLE_VALUE) {
+        /* 行协议：消息末尾补一个换行，注入器按行切分 */
         if (WriteFile(pipe, message, length, &written, NULL) && written == length) {
+            if (length == 0 || message[length - 1] != '\n') {
+                WriteFile(pipe, "\n", 1, &written, NULL);
+            }
             ok = 1;
         } else {
             CloseHandle(pipe);

@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Sequence
 from typing import Any
 
-from . import __version__, guard, history, launcher, pipeline, target
+from . import __version__, guard, history, launcher, pipe, pipeline, remote, target
 from .environment import collect
 from .log import ConsoleSink, Logger, Severity
 from .pipeline import InjectionRequest
@@ -24,9 +25,6 @@ EXIT_NOT_IMPLEMENTED = 3
 
 #: 还没实现的子命令及其所属阶段
 STAGE_OF = {
-    "call": 4,
-    "log": 4,
-    "watch": 4,
     "gui": 6,
 }
 
@@ -102,16 +100,22 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target(call)
     call.add_argument("--dll", required=True, help="已加载的 DLL")
     call.add_argument("--export", required=True, help="导出函数名")
-    call.add_argument("--args", default="", help="逗号分隔的参数")
+    call.add_argument("--args", default="", help="逗号分隔的参数：整数、s:UTF-16 字符串、a:ANSI 字符串")
+    call.add_argument("--timeout", type=float, default=5.0, help="等待上限（秒）")
+    call.add_argument("--stdcall", action="store_true", help="x86 上按 stdcall 调用（默认 cdecl）")
     _add_output_flags(call)
 
     log = subparsers.add_parser("log", help="跟踪 DLL 的日志通道")
     _add_target(log)
+    log.add_argument("--timeout", type=float, default=0.0, help="跟踪时长（秒），0 表示一直跟踪")
 
     watch = subparsers.add_parser("watch", help="等待进程出现后自动注入")
     watch.add_argument("--name", required=True, help="进程名")
     watch.add_argument("--dll", required=True, help="要注入的 DLL")
+    watch.add_argument("--method", default="auto", help="配方 ID，或 auto")
     watch.add_argument("--timeout", type=float, default=0.0, help="等待上限（秒），0 表示不限")
+    watch.add_argument("--settle", type=float, default=1.0, help="L3 稳定观察时长（秒）")
+    _add_output_flags(watch)
 
     gui = subparsers.add_parser("gui", help="打开图形界面")
     gui.add_argument("--pid", type=int, default=0, help="启动后预选的目标")
@@ -402,6 +406,69 @@ def _emit(text: str, stream: Any = None) -> None:
         flush()
 
 
+def _cmd_call(args: argparse.Namespace) -> int:
+    pid = _resolve_target(args)
+    arguments = remote.parse_arguments(args.args)
+    try:
+        result = remote.call_export(
+            pid, args.dll, args.export, arguments, timeout=args.timeout, cdecl=not args.stdcall
+        )
+    except (PrimitiveError, TargetError) as exc:
+        raise UsageError(f"远程调用失败：{exc}") from exc
+    if args.json:
+        _emit(json.dumps({
+            "function": result.function,
+            "address": result.address,
+            "value": result.value,
+            "value_hex": f"0x{result.value:X}",
+            "thread": result.tid,
+        }, ensure_ascii=False, indent=2))
+    else:
+        _emit(result.render())
+        _emit(f"  地址: 0x{result.address:X}（线程 {result.tid}）")
+    return EXIT_OK
+
+
+def _cmd_log(args: argparse.Namespace) -> int:
+    pid = _resolve_target(args)
+    server = pipe.LogServer(pid, lambda line: _emit(f"[{pid}] {line}"))
+    server.start()
+    _emit(f"跟踪 pid {pid} 的日志通道（Ctrl+C 结束）")
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+    try:
+        while deadline is None or time.monotonic() < deadline:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    for error in server.errors[:3]:
+        _emit(f"  日志通道：{error}", sys.stderr)
+    return EXIT_OK
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+    _emit(f"等待进程 {args.name} …")
+    while True:
+        pids = target.find_by_name(args.name)
+        if pids:
+            pid = pids[0]
+            launcher.wait_ready(pid, timeout=3.0)
+            report = pipeline.inject(
+                InjectionRequest(pid=pid, dll_path=args.dll, method=args.method, settle=args.settle)
+            )
+            history.record(report)
+            if args.json:
+                _emit(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+                return EXIT_OK if report.ok else EXIT_FAIL
+            _emit(report.render())
+            return EXIT_OK if report.ok else EXIT_FAIL
+        if deadline is not None and time.monotonic() >= deadline:
+            raise UsageError(f"等待超时：{args.name} 没有出现")
+        time.sleep(0.5)
+
+
 _HANDLERS = {
     "doctor": _cmd_doctor,
     "list": _cmd_list,
@@ -411,6 +478,9 @@ _HANDLERS = {
     "eject": _cmd_eject,
     "launch": _cmd_launch,
     "history": _cmd_history,
+    "call": _cmd_call,
+    "log": _cmd_log,
+    "watch": _cmd_watch,
 }
 
 #: 已实现的子命令

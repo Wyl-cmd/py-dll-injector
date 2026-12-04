@@ -7,6 +7,7 @@
  *   PyInjector_OnEject  卸载前调用
  *   PyInjector_Log      写一行日志到注入器的日志通道
  *   PyInjector_HookProc R8 用：跨进程钩子的回调（必须是导出，系统会在目标里调用它）
+ *   PyInjector_Add      远程调用示例：返回两个整数之和
  */
 #ifndef PYINJECTOR_SDK_H
 #define PYINJECTOR_SDK_H
@@ -25,6 +26,7 @@ __declspec(dllexport) void PyInjector_OnInject(void);
 __declspec(dllexport) void PyInjector_OnEject(void);
 __declspec(dllexport) int PyInjector_Log(const char *message);
 __declspec(dllexport) LRESULT CALLBACK PyInjector_HookProc(int code, WPARAM wparam, LPARAM lparam);
+__declspec(dllexport) int PyInjector_Add(int a, int b);
 
 #ifdef __cplusplus
 }

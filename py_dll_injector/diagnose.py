@@ -96,3 +96,29 @@ def explain_missing_module(
     if evidence:
         detail += "；" + "；".join(evidence)
     return Failure(api="模块核对", code=0, info=None, detail=detail, custom_cause=cause, custom_action=action)
+
+
+#: 常见的进程退出码（崩溃归因用）
+_EXIT_CODE_TEXT = {
+    0xC0000005: "访问冲突 0xC0000005",
+    0xC000001D: "非法指令 0xC000001D",
+    0xC0000094: "整数除零 0xC0000094",
+    0xC00000FD: "栈溢出 0xC00000FD",
+    0xC0000409: "安全机制终止进程（栈缓冲区溢出等）0xC0000409",
+    0xC0000374: "堆损坏 0xC0000374",
+    0xC0000135: "找不到依赖的 DLL 0xC0000135",
+    0xC0000142: "DLL 初始化失败 0xC0000142",
+}
+
+
+def describe_exit(code: int | None) -> str:
+    """把进程退出码翻译成一句可读的话。"""
+    if code is None:
+        return "退出码未知"
+    if code in _EXIT_CODE_TEXT:
+        return _EXIT_CODE_TEXT[code]
+    if code == 0:
+        return "退出码 0（正常结束）"
+    if code >= 0xC0000000:
+        return f"异常退出码 0x{code:08X}"
+    return f"退出码 {code}（0x{code:08X}）"

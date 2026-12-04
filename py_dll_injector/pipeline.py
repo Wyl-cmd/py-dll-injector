@@ -366,7 +366,7 @@ def _verify(
     else:
         report.mark(Level.L2, SKIPPED)
 
-    stable, warnings = primitives.settle(ctx.profile.pid, settle_seconds)
+    stable, warnings, exit_code = primitives.settle(ctx.profile.pid, settle_seconds, handle=ctx.handle)
     report.warnings.extend(warnings)
     if stable:
         report.mark(Level.L3, PASSED)
@@ -374,7 +374,7 @@ def _verify(
         report.mark(Level.L3, FAILED)
         if report.failure is None:
             report.failure = Failure.blocked(
-                "观察期内目标退出，注入可能引发了崩溃",
+                f"观察期内目标退出（{diagnose.describe_exit(exit_code)}），注入可能引发了崩溃",
                 "用 --settle 0 缩短观察期，或查看系统应用日志里的错误模块",
             )
 

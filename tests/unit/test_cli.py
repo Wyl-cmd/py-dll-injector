@@ -71,9 +71,6 @@ class DoctorTest(unittest.TestCase):
 class SkeletonTest(unittest.TestCase):
     def test_unimplemented_commands_report_their_stage(self) -> None:
         cases = [
-            (["call", "1234", "--dll", "a.dll", "--export", "f"], "call"),
-            (["log", "1234"], "log"),
-            (["watch", "--name", "a.exe", "--dll", "b.dll"], "watch"),
             (["gui"], "gui"),
         ]
         for argv, command in cases:
