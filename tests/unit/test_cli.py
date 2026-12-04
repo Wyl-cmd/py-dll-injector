@@ -36,6 +36,21 @@ class HelpTest(unittest.TestCase):
                 main(["inject", "1234"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_help_survives_narrow_stream_encoding(self) -> None:
+        """回归：输出重定向到管道时 Python 按系统代码页编码，英文系统上是 cp1252。
+
+        中文帮助在 cp1252 下全部编不了，--help 会直接抛 UnicodeEncodeError。
+        CI 的 Windows 机器正是英文系统；单元测试默认用 StringIO，测不出这个问题。
+        """
+        raw = io.BytesIO()
+        narrow = io.TextIOWrapper(raw, encoding="cp1252")
+        with redirect_stdout(narrow), redirect_stderr(narrow):
+            with self.assertRaises(SystemExit) as ctx:
+                main(["--help"])
+        narrow.flush()
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn(b"pyinjector", raw.getvalue())
+
 
 class DoctorTest(unittest.TestCase):
     def test_doctor_runs(self) -> None:

@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # runner 是英文系统，Python 往管道输出默认用 cp1252，中文会被替换成问号；统一成 UTF-8，日志才读得懂。
+  # 程序本身不依赖这个设置：标准流编不了的字符会替换而不是抛异常（有回归测试）。
+  PYTHONIOENCODING: utf-8
+
 jobs:
   lint:
     runs-on: windows-latest

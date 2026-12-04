@@ -88,6 +88,13 @@ def build(cmake: str, arch: str, generator: str, warnings_as_errors: bool) -> No
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 提示里有中文：输出重定向到管道时 Python 按系统代码页编码，英文系统（CI）上是 cp1252，
+    # 遇到中文会直接抛 UnicodeEncodeError。编不了的字符替换掉，不让输出本身导致脚本失败。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(description="构建靶场样例")
     parser.add_argument("--arch", action="append", choices=sorted(PLATFORMS), help="只构建指定架构，可重复")
     parser.add_argument(

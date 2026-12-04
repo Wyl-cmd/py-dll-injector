@@ -129,7 +129,26 @@ def _add_output_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-v", "--verbose", action="store_true", help="打印每一次 API 调用")
 
 
+def _harden_streams() -> None:
+    """标准输出/错误遇到编不了的字符时替换，而不是抛异常。
+
+    输出重定向到管道或文件时，Python 按系统代码页编码；在英文系统上（cp1252）
+    中文全部编不了，帮助信息这类不经过 _emit 的输出会直接崩溃。
+    真正的控制台走宽字符接口，不受影响。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (ValueError, OSError):
+            # 流被别的对象接管、不允许改错误处理时保持原样；_emit 和日志各自还有兜底
+            pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _harden_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):
